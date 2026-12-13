@@ -1,0 +1,547 @@
+---
+title: "Exploratory Data Analysis"
+date: today
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+    toc-location: left
+    number-sections: true
+    code-fold: true
+    code-summary: "Show code"
+    code-tools: true
+    theme: cosmo
+    fig-width: 7
+    fig-height: 4.5
+    fig-dpi: 300
+    fig-align: center
+    tbl-cap-location: top
+    fig-cap-location: bottom
+---
+
+## Setup
+
+The packages are loaded, one plot style is set for the whole document, and the two input files are located. Only the training recordings and the feature dictionary are used. The test recordings are not opened anywhere in this document.
+
+```{r}
+#| label: setup
+#| message: false
+
+# Purpose: load the packages for tables and plots.
+library(flextable)
+library(ggplot2)
+
+# Purpose: use one plain plot style throughout the document.
+theme_set(theme_minimal(base_size = 12))
+
+# Purpose: point to the two input files and stop early if either is missing.
+train_file      <- "../02_data/processed/train_recordings.rds"
+dictionary_file <- "../02_data/processed/feature_dictionary.csv"
+stopifnot(file.exists(train_file), file.exists(dictionary_file))
+```
+
+## Training data
+
+The training recordings and the feature dictionary are read. The predictor names and their families are taken from the dictionary, and the sizes are checked against the data preparation document.
+
+```{r}
+#| label: tbl-train-overview
+#| tbl-cap: "Training data used in this document."
+
+# Purpose: read the training recordings and the feature dictionary.
+pd_train <- readRDS(train_file)
+feature_dictionary <- read.csv(dictionary_file)
+
+# Purpose: keep the names and families of the features used for modeling.
+predictors <- feature_dictionary[feature_dictionary$role == "predictor", c("column", "family")]
+predictor_names <- predictors$column
+
+# Purpose: confirm the data match what the data preparation document saved.
+stopifnot(
+  nrow(pd_train) == 495,
+  length(unique(pd_train$id)) == 165,
+  length(predictor_names) == 717,
+  all(predictor_names %in% names(pd_train))
+)
+
+# Purpose: show the size of the training data.
+train_overview <- data.frame(
+  Item  = c("Recordings", "Participants", "Voice features"),
+  Count = c(nrow(pd_train), length(unique(pd_train$id)), length(predictor_names))
+)
+autofit(flextable(train_overview))
+```
+
+## Training sample
+
+One row per participant is formed, and participants are counted by study group and gender code.
+
+```{r}
+#| label: tbl-train-design
+#| tbl-cap: "Training participants by gender code and study group."
+
+# Purpose: keep one row per participant with a readable study group label.
+participants <- unique(pd_train[, c("id", "gender", "class")])
+participants$study_group <- ifelse(participants$class == 1,
+                                   "Parkinson's disease", "Healthy control")
+stopifnot(nrow(participants) == 165)
+
+# Purpose: count participants by gender code and study group, with totals.
+counts <- table(participants$gender, participants$study_group)
+design_table <- data.frame(
+  "Gender code"         = c(rownames(counts), "Total"),
+  "Healthy control"     = c(counts[, "Healthy control"], sum(counts[, "Healthy control"])),
+  "Parkinson's disease" = c(counts[, "Parkinson's disease"], sum(counts[, "Parkinson's disease"])),
+  check.names = FALSE, row.names = NULL
+)
+design_table$Total <- design_table[["Healthy control"]] + design_table[["Parkinson's disease"]]
+autofit(flextable(design_table))
+```
+
+::: {.callout-note title="Interpretation"}
+The training sample has 165 participants: 42 healthy controls and 123 with Parkinson's disease. About one participant in four is a healthy control. A model that labels everyone as Parkinson's disease would be right about 75% of the time while missing every control, which is why balanced error is used instead of plain accuracy. The smallest group is healthy controls with gender code 1 (15 participants), so results for that group rest on few people.
+:::
+
+## Agreement among the three recordings
+
+Each participant has three recordings. For every voice feature, the intraclass correlation is computed: the share of the feature's variation that comes from differences between participants, as opposed to differences among the three recordings of one participant. A value near 1 means the three recordings are almost the same. A value near 0 means they agree no better than recordings from different participants. The study group is not used. @tbl-agreement summarises the values by feature family.
+
+```{r}
+#| label: tbl-agreement
+#| tbl-cap: "Intraclass correlation of the voice features, by family. Higher values mean closer agreement among the three recordings of a participant."
+
+# Purpose: compute the intraclass correlation of each feature from the
+# variation between participants (msb) and within participants (msw).
+ids <- pd_train$id
+icc <- sapply(pd_train[predictor_names], function(x) {
+  msb <- 3 * var(tapply(x, ids, mean))
+  msw <- mean(tapply(x, ids, var))
+  (msb - msw) / (msb + 2 * msw)
+})
+
+# Purpose: keep the value of each feature together with its family, in file order.
+agreement <- data.frame(
+  feature = predictor_names,
+  family  = factor(predictors$family, levels = unique(predictors$family)),
+  icc     = icc,
+  row.names = NULL
+)
+
+# Purpose: summarise the values within each family and over all features.
+by_family <- split(agreement$icc, agreement$family)
+agreement_table <- data.frame(
+  "Feature family" = c(names(by_family), "All families"),
+  Features         = c(lengths(by_family), nrow(agreement)),
+  Lowest           = sprintf("%.2f", c(sapply(by_family, min), min(agreement$icc))),
+  Median           = sprintf("%.2f", c(sapply(by_family, median), median(agreement$icc))),
+  Highest          = sprintf("%.2f", c(sapply(by_family, max), max(agreement$icc))),
+  "Below 0.50"     = c(sapply(by_family, function(x) sum(x < 0.5)), sum(agreement$icc < 0.5)),
+  check.names = FALSE, row.names = NULL
+)
+autofit(flextable(agreement_table))
+```
+
+@fig-agreement shows the value of every feature, grouped by family.
+
+```{r}
+#| label: fig-agreement
+#| fig-cap: "Intraclass correlation of each voice feature, by family. Each point is one feature. The box marks the middle half of the features in a family and the line inside it marks the median."
+
+# Purpose: list the families from top to bottom in file order.
+agreement$family_plot <- factor(agreement$family, levels = rev(levels(agreement$family)))
+
+# Purpose: show every feature as a point, with a box summarising each family.
+ggplot(agreement, aes(x = icc, y = family_plot)) +
+  geom_boxplot(outlier.shape = NA, colour = "grey40") +
+  geom_point(position = position_jitter(height = 0.2, width = 0, seed = 1),
+             alpha = 0.4, size = 0.8) +
+  labs(x = "Intraclass correlation", y = NULL)
+```
+
+::: {.callout-note title="Interpretation"}
+For a typical feature, about 70% of the variation comes from differences between participants (median 0.69). The three recordings of a participant are therefore much more alike than recordings from different participants. This is why the split and the folds are made by participant: if recordings of one participant were placed on both sides, the model would be tested on voices it had nearly seen already.
+
+Agreement is not equally good everywhere. For 259 of the 717 features (36%) the value is below 0.50, meaning the three recordings differ from each other at least as much as participants differ. The Intensity and Formant families agree well. All four Bandwidth features agree poorly (0.12 to 0.24), and half of the Wavelet features are below 0.50. Averaging the three recordings of a participant reduces this recording-to-recording noise, which supports the averaged participant-level prediction.
+
+A few features have values below zero (lowest −0.35), all of them median or skewness summaries in the TQWT family. The lowest was examined. The cause is a single participant whose three recordings take extreme values of opposite sign, as far as 14 standard deviations from the centre. These largely cancel in the participant's average but make the three recordings look very different. A low value for a feature can therefore reflect a few extreme recordings and not general disagreement.
+:::
+
+## Feature scales
+
+The voice features are measured in different units. For every feature, the standard deviation across the training recordings is computed. The study group is not used. @tbl-scales summarises the standard deviations by feature family.
+
+```{r}
+#| label: tbl-scales
+#| tbl-cap: "Standard deviation of the voice features across the training recordings, by family."
+
+# Purpose: compute the standard deviation of each feature across the training recordings.
+scales <- data.frame(
+  feature = predictor_names,
+  family  = factor(predictors$family, levels = unique(predictors$family)),
+  sd      = sapply(pd_train[predictor_names], sd),
+  row.names = NULL
+)
+
+# Purpose: summarise the standard deviations within each family and over all features.
+sd_by_family <- split(scales$sd, scales$family)
+scales_table <- data.frame(
+  "Feature family" = c(names(sd_by_family), "All families"),
+  Features         = c(lengths(sd_by_family), nrow(scales)),
+  Smallest         = sprintf("%.1e", c(sapply(sd_by_family, min), min(scales$sd))),
+  Median           = sprintf("%.1e", c(sapply(sd_by_family, median), median(scales$sd))),
+  Largest          = sprintf("%.1e", c(sapply(sd_by_family, max), max(scales$sd))),
+  check.names = FALSE, row.names = NULL
+)
+autofit(flextable(scales_table))
+```
+
+@fig-scales shows the standard deviation of every feature. The horizontal axis is on a log scale, so each step is a tenfold change.
+
+```{r}
+#| label: fig-scales
+#| fig-cap: "Standard deviation of each voice feature across the training recordings, by family. Each point is one feature. The horizontal axis is on a log scale."
+
+# Purpose: list the families from top to bottom in file order.
+scales$family_plot <- factor(scales$family, levels = rev(levels(scales$family)))
+
+# Purpose: show every feature as a point, with a box summarising each family.
+ggplot(scales, aes(x = sd, y = family_plot)) +
+  geom_boxplot(outlier.shape = NA, colour = "grey40") +
+  geom_point(position = position_jitter(height = 0.2, width = 0, seed = 1),
+             alpha = 0.4, size = 0.8) +
+  scale_x_log10() +
+  labs(x = "Standard deviation (log scale)", y = NULL)
+```
+
+::: {.callout-note title="Interpretation"}
+The features are on very different scales. The smallest standard deviation is about 0.000003 and the largest is about 5.8 billion, a gap of roughly fifteen powers of ten. The gap is wide even inside one family: the Wavelet features alone run from 0.00025 to 5.8 billion. Only the Intensity, Formant and Bandwidth families are each on a similar scale.
+
+The models used later shrink coefficients by a penalty that treats every feature the same way. Without rescaling, a feature measured in large numbers would need a tiny coefficient and would escape the penalty, while a feature measured in small numbers would be penalised heavily. Every feature is therefore standardized before fitting. The centre and spread used for standardizing are learned from the fitting participants inside each fold, so that held-out participants play no part in them.
+:::
+
+## Extreme values
+
+The agreement analysis found one participant with recordings far from the rest on one feature. This section measures how common such values are. For every feature, each recording's distance from the feature's median is expressed in standard deviations, and a value more than 5 standard deviations away is counted as extreme. The study group is not used. @tbl-extremes gives the counts by feature family.
+
+```{r}
+#| label: tbl-extremes
+#| tbl-cap: "Extreme values in the training recordings, by feature family. A value is extreme when it lies more than 5 standard deviations from the median of its feature."
+
+# Purpose: express every value as its distance from the feature median, in standard deviations.
+X <- as.matrix(pd_train[predictor_names])
+distance <- abs(sweep(X, 2, apply(X, 2, median)))
+distance <- sweep(distance, 2, apply(X, 2, sd), "/")
+
+# Purpose: mark the values more than 5 standard deviations from the median.
+is_extreme <- distance > 5
+
+# Purpose: summarise the extreme values of each feature.
+extreme_count    <- colSums(is_extreme)
+largest_distance <- apply(distance, 2, max)
+
+# Purpose: count the extreme values within each family and over all features.
+fam <- scales$family
+extremes_table <- data.frame(
+  "Feature family"                 = c(levels(fam), "All families"),
+  Features                         = c(as.integer(table(fam)), length(fam)),
+  "Features with an extreme value" = c(tapply(extreme_count > 0, fam, sum), sum(extreme_count > 0)),
+  "Extreme values"                 = c(tapply(extreme_count, fam, sum), sum(extreme_count)),
+  "Largest distance"               = sprintf("%.1f", c(tapply(largest_distance, fam, max),
+                                                       max(largest_distance))),
+  check.names = FALSE, row.names = NULL
+)
+autofit(flextable(extremes_table))
+```
+
+@tbl-extreme-participants shows whether the extreme values are spread across participants or concentrated in a few. Each participant contributes 3 recordings and 717 features, so 2,151 values.
+
+```{r}
+#| label: tbl-extreme-participants
+#| tbl-cap: "Training participants by number of extreme values, out of 2,151 values per participant."
+
+# Purpose: count the extreme values of each participant across all features and recordings.
+per_participant <- tapply(rowSums(is_extreme), ids, sum)
+
+# Purpose: group the participants by how many extreme values they have.
+band <- cut(per_participant, breaks = c(-Inf, 0, 10, 50, Inf),
+            labels = c("None", "1 to 10", "11 to 50", "More than 50"))
+
+# Purpose: show the number of participants in each band and the largest single count.
+participants_table <- data.frame(
+  Measure = c(paste("Participants with extreme values:", levels(band)),
+              "Largest number of extreme values for one participant",
+              "Share of all extreme values held by that participant (%)"),
+  Count   = c(as.integer(table(band)),
+              max(per_participant),
+              sprintf("%.1f", 100 * max(per_participant) / sum(per_participant)))
+)
+autofit(flextable(participants_table))
+```
+
+::: {.callout-note title="Interpretation"}
+Extreme values are common in these data. Of the 717 features, 484 (68%) have at least one recording more than 5 standard deviations from the median, and the furthest lies 22 standard deviations away. In total there are 1,650 such values, about 0.5% of all values. For bell-shaped data, fewer than one would be expected. Most are in the Wavelet and TQWT families; the Formant family has none.
+
+The extreme values are not the work of a few participants. Four out of five participants (132 of 165) have at least one. Eight participants have more than 50, and the most affected participant has 107, which is 6.5% of the total. Removing participants would therefore not solve the issue, and none are removed.
+
+Two consequences follow for the models. Standardizing puts features on a common scale but does not pull extreme recordings in, so a single feature can still dominate the prediction for one recording. Results may also vary between folds, depending on where the most affected participants fall. The penalty on the coefficients and the averaging over three recordings both reduce these effects.
+:::
+
+## Correlation among features
+
+Many voice features measure related properties of the same signal. For every pair of features, the absolute correlation across the training recordings is computed. The study group is not used. @tbl-correlation summarises the correlations by feature family.
+
+```{r}
+#| label: tbl-correlation
+#| tbl-cap: "Absolute correlation between voice features. Family rows use pairs of features within the family. The last row uses all pairs."
+
+# Purpose: compute the absolute correlation of every pair of features.
+R <- abs(cor(X))
+diag(R) <- NA
+
+# Purpose: for each feature, find its strongest correlation with any other feature.
+strongest_partner <- apply(R, 1, max, na.rm = TRUE)
+
+# Purpose: collect the pairwise correlations within each family, and over all pairs.
+within_family <- lapply(levels(fam), function(f) {
+  block <- R[fam == f, fam == f]
+  block[upper.tri(block)]
+})
+pair_sets <- c(within_family, list(R[upper.tri(R)]))
+
+# Purpose: summarise the correlations within each family and over all pairs.
+correlation_table <- data.frame(
+  "Feature family"              = c(levels(fam), "All families"),
+  Features                      = c(as.integer(table(fam)), length(fam)),
+  "Median absolute correlation" = sprintf("%.2f", sapply(pair_sets, median)),
+  "Pairs above 0.90 (%)"        = sprintf("%.1f", sapply(pair_sets, function(v) 100 * mean(v > 0.9))),
+  "Features with a partner above 0.90" = c(tapply(strongest_partner > 0.9, fam, sum),
+                                           sum(strongest_partner > 0.9)),
+  check.names = FALSE, row.names = NULL
+)
+autofit(flextable(correlation_table))
+```
+
+@fig-correlation shows the typical correlation between features of every pair of families. The diagonal gives the typical correlation inside one family.
+
+```{r}
+#| label: fig-correlation
+#| fig-cap: "Median absolute correlation between features, for every pair of feature families. Diagonal cells use pairs of features within one family."
+#| fig-height: 5.5
+
+# Purpose: compute the median absolute correlation for every pair of families.
+family_pairs <- expand.grid(row = levels(fam), col = levels(fam), stringsAsFactors = FALSE)
+family_pairs$median_r <- mapply(
+  function(a, b) median(R[fam == a, fam == b], na.rm = TRUE),
+  family_pairs$row, family_pairs$col
+)
+
+# Purpose: keep the families in file order, first family at the top left.
+family_pairs$row <- factor(family_pairs$row, levels = rev(levels(fam)))
+family_pairs$col <- factor(family_pairs$col, levels = levels(fam))
+
+# Purpose: show the family-by-family correlations as a labelled grid.
+ggplot(family_pairs, aes(x = col, y = row, fill = median_r)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", median_r)), size = 3) +
+  scale_fill_gradient(low = "white", high = "steelblue", limits = c(0, 1)) +
+  labs(x = NULL, y = NULL, fill = "Median absolute\ncorrelation") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+::: {.callout-note title="Interpretation"}
+Taken over all pairs, the features are only weakly related: the median absolute correlation is 0.06, and fewer than 1 pair in 100 is correlated above 0.90. That small share still involves most of the features. Of the 717 features, 483 (67%) have at least one other feature correlated with them above 0.90, so most features have a near-copy somewhere in the data. Nearly all Wavelet features (174 of 182) are in this position.
+
+The families differ. The Intensity features are almost interchangeable (median 0.90). The Baseline and Wavelet families contain many closely related pairs (about 1 pair in 10 above 0.90). The Formant, Bandwidth, MFCC and TQWT families are much less related inside (medians of 0.17 or lower), so a family is not always a set of similar features.
+
+This shapes how the models are expected to behave. When two features are near-copies, the lasso tends to keep one and drop the other, and which one it keeps can change from fold to fold. Ridge and the elastic net spread the weight across related features. Features chosen by the lasso should therefore be read as representatives of a set of related features, not as the only ones that matter.
+
+Features from different families are only weakly related. The typical correlation between two families is 0.23 or lower in every case, so the near-copies described above sit inside families and not across them. Each family therefore brings largely separate information.
+:::
+
+## Separation between study groups, one feature at a time
+
+This section asks how well each feature on its own separates participants with Parkinson's disease from healthy controls. The three recordings of each participant are averaged first, so each participant counts once. The measure is the area under the ROC curve for the single feature: the chance that a randomly chosen patient and a randomly chosen control are ranked in the right order by that feature. A value of 0.50 means no separation and 1.00 means perfect separation. The measure uses ranks, so it is not affected by extreme values. @tbl-separation summarises the values by feature family.
+
+```{r}
+#| label: tbl-separation
+#| tbl-cap: "Single-feature area under the ROC curve for separating the study groups, by feature family. Computed on participant averages in the training set."
+
+# Purpose: average the three recordings of each participant, feature by feature.
+P <- rowsum(X, ids) / 3
+participant_class <- participants$class[match(rownames(P), participants$id)]
+n_pd      <- sum(participant_class == 1)
+n_control <- sum(participant_class == 0)
+
+# Purpose: compute, for each feature, the chance that a patient has a higher value than a control.
+pd_higher <- apply(P, 2, function(x) {
+  (mean(rank(x)[participant_class == 1]) - (n_pd + 1) / 2) / n_control
+})
+
+# Purpose: express the separation as a value from 0.50 to 1.00, whichever group is higher.
+separation <- data.frame(
+  feature   = predictor_names,
+  family    = fam,
+  auc       = pmax(pd_higher, 1 - pd_higher),
+  higher_in = ifelse(pd_higher > 0.5, "Parkinson's disease", "Healthy control"),
+  row.names = NULL
+)
+
+# Purpose: summarise the separation within each family and over all features.
+auc_by_family <- split(separation$auc, separation$family)
+separation_table <- data.frame(
+  "Feature family"      = c(names(auc_by_family), "All families"),
+  Features              = c(lengths(auc_by_family), nrow(separation)),
+  Median                = sprintf("%.2f", c(sapply(auc_by_family, median), median(separation$auc))),
+  Highest               = sprintf("%.2f", c(sapply(auc_by_family, max), max(separation$auc))),
+  "Features above 0.70" = c(sapply(auc_by_family, function(v) sum(v > 0.7)), sum(separation$auc > 0.7)),
+  check.names = FALSE, row.names = NULL
+)
+autofit(flextable(separation_table))
+```
+
+@fig-separation shows the value of every feature, grouped by family.
+
+```{r}
+#| label: fig-separation
+#| fig-cap: "Single-feature area under the ROC curve, by family. Each point is one feature. The dashed line at 0.50 marks no separation."
+
+# Purpose: list the families from top to bottom in file order.
+separation$family_plot <- factor(separation$family, levels = rev(levels(separation$family)))
+
+# Purpose: show every feature as a point, with a box summarising each family.
+ggplot(separation, aes(x = auc, y = family_plot)) +
+  geom_vline(xintercept = 0.5, linetype = "dashed", colour = "grey50") +
+  geom_boxplot(outlier.shape = NA, colour = "grey40") +
+  geom_point(position = position_jitter(height = 0.2, width = 0, seed = 1),
+             alpha = 0.4, size = 0.8) +
+  labs(x = "Single-feature area under the ROC curve", y = NULL)
+```
+::: {.callout-note title="Interpretation"}
+Many features carry some information about the study group, but none separates the groups well alone. The typical feature scores 0.64, where 0.50 means no separation. With this many features and this few controls, a feature with no real information would be expected to score about 0.54, so the typical feature is clearly above chance. In all, 130 of the 717 features score above 0.70. The best single feature scores 0.85 and belongs to the MFCC family.
+
+The families differ in strength. The Baseline family is the most consistent: 13 of its 21 features score above 0.70. The TQWT family supplies the largest number of such features (82), and the MFCC family the strongest ones. The Bandwidth features show no separation beyond chance (0.55), and they were also the features whose three recordings agreed least.
+
+Because the information is spread over many features of moderate strength, combining features is expected to do better than any one of them. This comparison is descriptive only. It uses the study group of every training participant, so it is not used to choose features for the models; any selection is made inside the cross-validation folds.
+:::
+
+@tbl-top-features lists the ten features with the strongest separation.
+
+```{r}
+#| label: tbl-top-features
+#| tbl-cap: "The ten voice features with the highest single-feature area under the ROC curve."
+
+# Purpose: list the ten features that separate the study groups best on their own.
+top <- head(separation[order(-separation$auc), ], 10)
+top_table <- data.frame(
+  Feature              = top$feature,
+  "Feature family"     = top$family,
+  "Area under the ROC curve" = sprintf("%.2f", top$auc),
+  "Higher in"          = top$higher_in,
+  check.names = FALSE
+)
+autofit(flextable(top_table))
+```
+
+::: {.callout-note title="Interpretation"}
+Nine of the ten strongest features belong to the MFCC family, and all nine are standard deviations, which measure how much a quantity varies during the recording. The tenth is a shimmer measure from the Baseline family, which describes variation in loudness from one voice cycle to the next. All ten are higher in participants with Parkinson's disease. The strongest single features therefore describe the same thing: a voice that is less steady while holding a vowel.
+
+Several of these features come in closely related pairs, such as the 8th delta and the 8th delta-delta. This matches the earlier finding that most features have a near-copy, and it means the ten features are fewer than ten separate pieces of information.
+:::
+
+## Differences by gender code
+Voice differs by gender, and the two study groups do not have the same gender mix: 15 of the 42 healthy controls (36%) have gender code 1, against 70 of the 123 participants with Parkinson's disease (57%). A feature that mainly reflects gender could therefore appear to separate the study groups. To see how strongly the features reflect gender, the single-feature area under the ROC curve is computed again, this time for separating gender code 1 from gender code 0. @tbl-gender summarises the values by feature family.
+
+```{r}
+#| label: tbl-gender
+#| tbl-cap: "Single-feature area under the ROC curve for separating the two gender codes, by feature family. Computed on participant averages in the training set."
+
+# Purpose: compute, for each feature, how well it separates gender code 1 from gender code 0.
+participant_gender <- participants$gender[match(rownames(P), participants$id)]
+n_one  <- sum(participant_gender == 1)
+n_zero <- sum(participant_gender == 0)
+one_higher <- apply(P, 2, function(x) {
+  (mean(rank(x)[participant_gender == 1]) - (n_one + 1) / 2) / n_zero
+})
+separation$gender_auc <- pmax(one_higher, 1 - one_higher)
+
+# Purpose: summarise the gender separation within each family and over all features.
+gender_by_family <- split(separation$gender_auc, separation$family)
+both_high <- separation$auc > 0.7 & separation$gender_auc > 0.7
+gender_table <- data.frame(
+  "Feature family"      = c(names(gender_by_family), "All families"),
+  Features              = c(lengths(gender_by_family), nrow(separation)),
+  Median                = sprintf("%.2f", c(sapply(gender_by_family, median), median(separation$gender_auc))),
+  Highest               = sprintf("%.2f", c(sapply(gender_by_family, max), max(separation$gender_auc))),
+  "Features above 0.70" = c(sapply(gender_by_family, function(v) sum(v > 0.7)), sum(separation$gender_auc > 0.7)),
+  "Above 0.70 for both gender and study group" = c(tapply(both_high, separation$family, sum), sum(both_high)),
+  check.names = FALSE, row.names = NULL
+)
+autofit(flextable(gender_table))
+```
+@fig-gender compares, for every feature, how well it separates the gender codes with how well it separates the study groups.
+
+```{r}
+#| label: fig-gender
+#| fig-cap: "Single-feature area under the ROC curve for gender code (horizontal) and for study group (vertical). Each point is one feature. Dashed lines mark 0.70. Features in the upper right separate both."
+#| fig-height: 6
+
+# Purpose: plot each feature's separation of gender against its separation of the study groups.
+ggplot(separation, aes(x = gender_auc, y = auc)) +
+  geom_hline(yintercept = 0.7, linetype = "dashed", colour = "grey50") +
+  geom_vline(xintercept = 0.7, linetype = "dashed", colour = "grey50") +
+  geom_point(alpha = 0.4, size = 0.9) +
+  facet_wrap(~ family, ncol = 4) +
+  labs(x = "Area under the ROC curve for gender code",
+       y = "Area under the ROC curve for study group")
+```
+::: {.callout-note title="Interpretation"}
+Most features carry little information about gender: the typical feature scores 0.56, close to the level expected by chance. A sizeable minority do, however. In all, 119 of the 717 features score above 0.70 for gender, and 82 of these are in the Wavelet family. The strongest scores 0.90, higher than any feature scores for the study group.
+
+The strongest features for the study group are not gender features. The MFCC features that score highest for the study group score near chance for gender, and only 7 features score above 0.70 for both. The count of 7 understates the overlap, however. The figure shows a tight cluster of 80 Wavelet features that separate gender very strongly (above 0.85) and also separate the study groups moderately (0.63 to 0.68), just under the 0.70 line. For those features, part of the apparent difference between study groups may come from gender.
+
+The concern is therefore real. The models combine many features, and a model could work out gender from features like these and use it, because participants with Parkinson's disease are more often gender code 1. For this reason every model is fitted with two sets of weights, one balancing the study groups only and one balancing the study groups and gender together, and the two sets of results are compared.
+:::
+
+## Summary
+@tbl-eda-summary brings the findings together and states what each means for the modeling that follows.
+
+```{r}
+#| label: tbl-eda-summary
+#| tbl-cap: "Findings from the training data and their consequence for modeling."
+
+# Purpose: list each finding next to the modeling choice it supports.
+eda_summary <- data.frame(
+  Finding = c(
+    "Recordings of the same participant are much alike (median intraclass correlation 0.69).",
+    "For 36% of features, the three recordings of a participant agree poorly.",
+    "Feature scales differ by about fifteen powers of ten.",
+    "68% of features have extreme values, spread over 80% of participants.",
+    "67% of features have a near-copy (correlation above 0.90).",
+    "Information about the study group is spread over many features; the best single feature scores 0.85.",
+    "Feature families differ greatly in size and in how alike their features are.",
+    "119 features reflect gender; a cluster of 80 Wavelet features also separates the study groups moderately."
+  ),
+  Consequence = c(
+    "The split and all folds are made by participant.",
+    "Predictions for the three recordings are averaged into one per participant.",
+    "Features are standardized, using values learned inside each fold.",
+    "No participant is removed. Results are expected to vary between folds.",
+    "Ridge and elastic net are fitted alongside the lasso. Features kept by the lasso are read as representatives of related features.",
+    "Models that combine many features are used.",
+    "Group lasso results are read with the family sizes in mind.",
+    "Every model is fitted with class weights and with class and gender weights, and the two are compared."
+  )
+)
+autofit(width(flextable(eda_summary), width = 3.2))
+```
+## Session information
+The R version and package versions used to produce this document are recorded below, so the results can be reproduced.
+
+```{r}
+#| label: session-info
+
+# Purpose: record the R version and package versions used.
+sessionInfo()
+```
+

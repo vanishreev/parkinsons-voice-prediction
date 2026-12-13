@@ -1,0 +1,45 @@
+# Original folder contents remain local; only final portfolio files are tracked.
+/01_proposal/
+/02_data/raw/
+/02_data/processed/
+/04_results/
+/06_references/
+/07_notes/
+/modeling.qmd
+/03_code/*.html
+/05_report/*.docx
+/05_report/report.qmd
+
+# R sessions, local packages, credentials, and render caches
+.RData
+.Rhistory
+.Ruserdata
+.Rproj.user/
+.Renviron
+.env
+.env.*
+!.env.example
+*.rds
+*.rar
+/renv/library/
+/renv/staging/
+/renv/cache/
+/renv/local/
+/.quarto/
+/_freeze/
+/_rendered/
+*_cache/
+*_files/
+.DS_Store
+.AppleDouble
+~$*
+*.swp
+*.swo
+*.log
+
+# Presentation stays local and is not published.
+/05_report/slides.qmd
+/05_report/slides.html
+
+# Final course report stays local.
+/05_report/Parkinsons_Voice_Final_Report_rebuild.pdf

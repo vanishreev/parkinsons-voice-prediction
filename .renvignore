@@ -1,0 +1,9 @@
+01_proposal/
+02_data/
+04_results/
+05_report/*.html
+05_report/*.pdf
+05_report/*.docx
+07_notes/
+modeling.qmd
+_rendered/

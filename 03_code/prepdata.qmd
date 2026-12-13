@@ -1,0 +1,565 @@
+---
+title: "Data Preparation"
+date: today
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+    toc-location: left
+    number-sections: true
+    code-fold: true
+    code-summary: "Show code"
+    code-tools: true
+    theme: cosmo
+    fig-width: 7
+    fig-height: 4.5
+    fig-dpi: 300
+    fig-align: center
+    tbl-cap-location: top
+    fig-cap-location: bottom
+---
+
+## Setup
+```{r}
+#| label: setup
+#| message: false
+
+# Purpose: load the package used to display tables.
+library(flextable)
+
+# Purpose: fix the random seed once so the split and folds are reproducible.
+set.seed(20261123)
+
+# Purpose: stop if the raw data cannot be reached from 03_code.
+raw_file <- "../02_data/raw/pd_speech_features.csv"
+stopifnot(file.exists(raw_file))
+```
+
+## Raw data
+The raw file has two header rows. The first holds feature-family labels and
+the second holds column names.
+
+```{r}
+#| label: read-raw
+
+# Purpose: read the two header rows as text.
+# Row 1 holds feature-family labels, row 2 holds column names.
+header <- read.csv(raw_file, header = FALSE, nrows = 2, colClasses = "character")
+family_row   <- trimws(unlist(header[1, ]))
+column_names <- trimws(unlist(header[2, ]))
+
+# Purpose: read the recordings below the header rows and attach the column names.
+pd <- read.csv(raw_file, header = FALSE, skip = 2, col.names = column_names)
+
+# Purpose: stop if the data do not have the shape stated in the proposal.
+stopifnot(nrow(pd) == 756, ncol(pd) == 755)
+```
+
+## Feature families
+Each voice feature is assigned to its family using the first header row.
+The participant identifier, gender and study group are not voice features and
+are left without a family.
+```{r}
+#| label: feature-dictionary
+
+# Purpose: carry each family label forward across the columns it covers.
+family <- family_row
+for (j in 2:length(family)) {
+  if (family[j] == "") family[j] <- family[j - 1]
+}
+
+# Purpose: mark the three columns that are not voice features.
+family[column_names %in% c("id", "gender", "class")] <- NA
+
+# Purpose: keep one row per column with its family, for later grouping.
+feature_dictionary <- data.frame(column = column_names, family = family,
+                                 row.names = NULL)
+
+# Purpose: stop if the number of voice features is not 752.
+stopifnot(sum(!is.na(feature_dictionary$family)) == 752)
+```
+
+## Size of the raw data
+@tbl-overview gives the number of recordings, participants, columns and
+voice features in the raw file.
+```{r}
+#| label: tbl-overview
+#| tbl-cap: "Size of the raw data."
+
+# Purpose: summarise the size of the raw data in one table.
+overview <- data.frame(
+  Item  = c("Recordings", "Participants", "Columns", "Voice features"),
+  Count = c(nrow(pd), length(unique(pd$id)), ncol(pd),
+            sum(!is.na(feature_dictionary$family)))
+)
+autofit(flextable(overview))
+```
+
+## Size of each feature family
+@tbl-families gives the number of voice features in each family, in the
+order the families appear in the file.
+```{r}
+#| label: tbl-families
+#| tbl-cap: "Voice features in each family."
+
+# Purpose: count the voice features in each family, in file order.
+family_levels <- unique(family[!is.na(family)])
+family_counts <- as.data.frame(table(factor(family, levels = family_levels)))
+names(family_counts) <- c("Feature family", "Features")
+
+# Purpose: display the family sizes as a table.
+autofit(flextable(family_counts))
+```
+
+::: {.callout-note title="Interpretation"}
+The file holds 756 recordings from 252 participants. Three columns identify
+the participant, the gender and the study group. The other 752 are voice
+features in eight families. The families are very unequal in size: the
+largest has 432 features and the smallest has 3. This matters later for the
+group lasso, which treats each family as one unit.
+:::
+
+## Data audit
+The raw data are checked for missing values, columns that are not numeric,
+participants without exactly three recordings, participants whose study
+group or gender code changes between recordings, and recordings that exactly
+repeat another row. @tbl-audit gives the count for each check.
+
+```{r}
+#| label: tbl-audit
+#| tbl-cap: "Data audit. A count of zero means no problem was found."
+
+# Purpose: count the recordings of each participant.
+recordings_per_participant <- table(pd$id)
+
+# Purpose: count the distinct study-group and gender values of each participant.
+class_values <- tapply(pd$class,  pd$id, function(x) length(unique(x)))
+gender_values   <- tapply(pd$gender, pd$id, function(x) length(unique(x)))
+
+# Purpose: collect the result of every check in one table.
+audit <- data.frame(
+  Check = c("Missing values",
+            "Columns not read as numbers",
+            "Participants without exactly three recordings",
+            "Participants with more than one study group",
+            "Participants with more than one gender code",
+            "Recordings that exactly repeat another row"),
+  Count = c(sum(is.na(pd)),
+            sum(!sapply(pd, is.numeric)),
+            sum(recordings_per_participant != 3),
+            sum(class_values != 1),
+            sum(gender_values != 1),
+            sum(duplicated(pd)))
+)
+autofit(flextable(audit))
+```
+
+The checks that later steps depend on are enforced, and the participant
+with a repeated recording is identified.
+
+```{r}
+#| label: audit-enforce
+
+# Purpose: stop if any value is missing, so its handling is decided before continuing.
+stopifnot(sum(is.na(pd)) == 0)
+
+# Purpose: stop if any participant lacks three recordings, one study group and one gender code.
+stopifnot(all(recordings_per_participant == 3),
+          all(class_values == 1),
+          all(gender_values == 1))
+
+# Purpose: identify the participant whose recording repeats another row.
+repeated_id <- pd$id[duplicated(pd)]
+repeated_id
+```
+
+::: {.callout-note title="Interpretation"}
+The data have no missing values and every column is numeric. Every participant has exactly three recordings, one study group and one gender code. One recording exactly repeats another row; it belongs to participant r repeated_id. The repeated recording is kept, so that every participant has three recordings. Its effect is small, because the three recordings of a participant are averaged into one prediction.
+:::
+
+## Participants by study group and gender
+@tbl-design counts the participants in each combination of study group and
+gender code. The file does not say which gender code is male, so the codes are
+shown as they are.
+
+```{r}
+#| label: tbl-design
+#| tbl-cap: "Participants by study group and gender code."
+
+# Purpose: reduce the data to one row per participant.
+participants <- unique(pd[, c("id", "gender", "class")])
+stopifnot(nrow(participants) == 252)
+
+# Purpose: count participants in each combination of gender code and study group.
+counts <- table(participants$gender, participants$class)
+design <- data.frame(
+  "Gender code"            = rownames(counts),
+  "Healthy control"     = as.integer(counts[, "0"]),
+  "Parkinson's disease" = as.integer(counts[, "1"]),
+  check.names = FALSE
+)
+design$Total <- design[["Healthy control"]] + design[["Parkinson's disease"]]
+
+# Purpose: display the counts as a table.
+autofit(flextable(design))
+```
+
+::: {.callout-note title="Interpretation"}
+Of the 252 participants, 188 have Parkinson's disease and 64 are healthy
+controls, about three patients for each control. The smallest group is the
+23 controls with gender code 1. Because the groups are unequal, the split and
+the folds are balanced on both study group and gender. These counts use the
+study group of every participant, including those later placed in the test
+set. No model is involved at this step.
+:::
+
+## Training and test split
+Participants are divided into a training set and a held-out test set.
+The split is made by participant, never by recording, and 65% of the
+participants in each combination of study group and gender are drawn for
+training. @tbl-split gives the result.
+
+```{r}
+#| label: tbl-split
+#| tbl-cap: "Participants in the training and test sets, by study group and gender code."
+
+# Purpose: fix the seed immediately before the random draw, so this chunk
+# gives the same split whenever it is run.
+set.seed(20261123)
+
+# Purpose: label each participant with its study group and gender code.
+participants$group <- paste0(
+  ifelse(participants$class == 1, "Parkinson's disease", "Healthy control"),
+  ", gender code ", participants$gender
+)
+
+# Purpose: within each group, draw 65% of the participants for training.
+train_ids <- unlist(lapply(
+  split(participants$id, participants$group),
+  function(ids) sample(ids, size = round(0.65 * length(ids)))
+))
+participants$set <- ifelse(participants$id %in% train_ids, "Training", "Test")
+
+# Purpose: count training and test participants in each group, with a total row.
+tab <- table(participants$group, participants$set)
+split_table <- data.frame(
+  Group    = c(rownames(tab), "All participants"),
+  Training = as.integer(c(tab[, "Training"], sum(tab[, "Training"]))),
+  Test     = as.integer(c(tab[, "Test"],     sum(tab[, "Test"])))
+)
+split_table[["Training share (%)"]] <- sprintf(
+  "%.1f", 100 * split_table$Training / (split_table$Training + split_table$Test)
+)
+
+# Purpose: display the split as a table.
+autofit(flextable(split_table))
+```
+
+::: {.callout-note title="Interpretation"}
+The training set holds 165 participants and the test set holds 87. Each of
+the four groups keeps close to 65% of its participants for training, so
+the two sets have nearly the same mix of study group and gender. The
+training set contains 42 healthy controls and 123 participants with
+Parkinson's disease.
+:::
+
+Every recording is placed on the same side of the split as its participant.
+The checks confirm that no participant appears in both sets and that each
+participant keeps all three recordings.
+
+```{r}
+#| label: split-rows
+
+# Purpose: place every recording on the same side of the split as its participant.
+is_train <- pd$id %in% train_ids
+pd_train <- pd[is_train, ]
+pd_test  <- pd[!is_train, ]
+
+# Purpose: stop if a participant appears in both sets, or if any recording is lost.
+stopifnot(length(intersect(pd_train$id, pd_test$id)) == 0,
+          nrow(pd_train) == 3 * length(train_ids),
+          nrow(pd_train) + nrow(pd_test) == nrow(pd))
+```
+
+## Feature checks on the training recordings
+
+Two checks are made using the training recordings only. The first looks
+for features that take a single value. The second looks for features whose
+values are all numerically zero, defined as a largest absolute value below
+1e-10. @tbl-feature-checks gives the results.
+
+```{r}
+#| label: tbl-feature-checks
+#| tbl-cap: "Feature checks on the training recordings."
+
+# Purpose: list the voice-feature columns.
+feature_names <- feature_dictionary$column[!is.na(feature_dictionary$family)]
+
+# Purpose: find features that take a single value in the training recordings.
+is_constant <- sapply(pd_train[feature_names], function(x) max(x) == min(x))
+
+# Purpose: find features whose values are all numerically zero in the training recordings.
+largest_value <- sapply(pd_train[feature_names], function(x) max(abs(x)))
+is_near_zero  <- largest_value < 1e-10
+
+# Purpose: show the counts, and the gap in scale between the two sets of features.
+feature_checks <- data.frame(
+  Check  = c("Features with a single value",
+             "Features with every value below 1e-10 in absolute size",
+             "Largest absolute value among those features",
+             "Smallest largest-absolute value among all other features"),
+  Result = c(sum(is_constant),
+             sum(is_near_zero),
+             sprintf("%.1e", max(largest_value[is_near_zero])),
+             sprintf("%.1e", min(largest_value[!is_near_zero])))
+)
+autofit(flextable(feature_checks))
+```
+::: {.callout-note title="Interpretation"}
+No feature takes a single value in the training recordings. Thirty-five
+features are numerically zero: their largest values are near 1e-17, while
+every other feature reaches at least 1e-05. The gap between the two sets
+is very wide, so the cut-off of 1e-10 does not depend on a fine judgment.
+Standardizing these 35 features would stretch values at the scale of
+rounding error to the same scale as real measurements. They are therefore
+removed. The rule uses the training recordings only and does not use the
+study group.
+:::
+
+## Removing numerically zero features
+
+The features identified above are removed from the training and test
+recordings. The rule was set using the training recordings; the test
+recordings are not examined, only reduced to the same columns.
+@tbl-predictors gives the number of features kept in each family.
+
+```{r}
+#| label: tbl-predictors
+#| tbl-cap: "Voice features removed and kept in each family."
+
+# Purpose: record which features the fixed rule removes, and which remain as predictors.
+removed_features <- feature_names[is_near_zero]
+predictor_names  <- setdiff(feature_names, removed_features)
+
+# Purpose: mark the role of every column in the feature dictionary.
+feature_dictionary$role <- ifelse(
+  is.na(feature_dictionary$family), "not a feature",
+  ifelse(feature_dictionary$column %in% removed_features, "removed", "predictor")
+)
+
+# Purpose: drop the removed features from the training and test recordings.
+pd_train <- pd_train[, !(names(pd_train) %in% removed_features)]
+pd_test  <- pd_test[,  !(names(pd_test)  %in% removed_features)]
+
+# Purpose: count the features removed and kept in each family, with a total row.
+features <- feature_dictionary[!is.na(feature_dictionary$family), ]
+n_all     <- as.integer(table(factor(features$family, levels = family_levels)))
+n_removed <- as.integer(table(factor(features$family[features$role == "removed"],
+                                     levels = family_levels)))
+predictor_counts <- data.frame(
+  "Feature family" = c(family_levels, "All families"),
+  Features         = c(n_all, sum(n_all)),
+  Removed          = c(n_removed, sum(n_removed)),
+  check.names = FALSE
+)
+predictor_counts$Kept <- predictor_counts$Features - predictor_counts$Removed
+
+# Purpose: display the counts as a table.
+autofit(flextable(predictor_counts))
+```
+
+::: {.callout-note title="Interpretation"}
+All 35 removed features belong to the TQWT family, which goes from 432
+features to 397. The other seven families are unchanged. In total, 717
+voice features remain as predictors.
+:::
+
+## Cross-validation folds
+
+The training participants are divided into five outer folds, and this is
+repeated three times with different random divisions. Folds are made by
+participant, so all three recordings of a participant stay in the same
+fold. Within each combination of study group and gender, participants are
+spread evenly across the folds. @tbl-outer-folds gives the size of each
+outer fold.
+
+```{r}
+#| label: tbl-outer-folds
+#| tbl-cap: "Participants in each outer fold, for each of the three repeats."
+
+# Purpose: fix the seed immediately before the random draws. The value is the
+# project seed plus one, so the folds do not reuse the random numbers of the split.
+set.seed(20261123 + 1)
+
+n_repeats <- 3
+n_outer   <- 5
+n_inner   <- 5
+
+# Purpose: assign participants to k folds, spreading each group evenly across folds.
+assign_folds <- function(groups, k) {
+  fold <- integer(length(groups))
+  for (g in unique(groups)) {
+    in_group <- which(groups == g)
+    fold[in_group] <- sample(rep(sample(k), length.out = length(in_group)))
+  }
+  fold
+}
+
+# Purpose: keep one row per training participant.
+train_participants <- participants[participants$set == "Training",
+                                   c("id", "class", "gender", "group")]
+
+# Purpose: create the outer folds, one column per repeat.
+for (r in 1:n_repeats) {
+  train_participants[[paste0("outer_r", r)]] <-
+    assign_folds(train_participants$group, n_outer)
+}
+
+# Purpose: count participants, controls and patients in every outer fold.
+outer_summary <- do.call(rbind, lapply(1:n_repeats, function(r) {
+  fold <- factor(train_participants[[paste0("outer_r", r)]], levels = 1:n_outer)
+  data.frame(
+    Repeat                = r,
+    Fold                  = 1:n_outer,
+    Participants          = as.integer(table(fold)),
+    "Healthy controls"    = as.integer(table(fold[train_participants$class == 0])),
+    "Parkinson's disease" = as.integer(table(fold[train_participants$class == 1])),
+    check.names = FALSE
+  )
+}))
+
+# Purpose: display the outer folds as a table.
+autofit(flextable(outer_summary))
+```
+
+::: {.callout-note title="Interpretation"}
+Each outer fold holds 32 to 34 participants, of whom 8 or 9 are healthy
+controls. The folds are therefore similar in size and in mix. The small
+number of controls matters for later results: in a fold with 8 controls,
+one misclassified control changes the error for controls by about 12
+percentage points.
+:::
+
+For every outer fold, the participants outside that fold are divided again
+into five inner folds, which are used to choose tuning values. The same
+rule is applied: division by participant, spread evenly within each
+combination of study group and gender. @tbl-inner-folds summarises the
+inner folds.
+
+```{r}
+#| label: tbl-inner-folds
+#| tbl-cap: "Healthy controls in the inner folds, across all repeats and outer folds."
+
+# Purpose: for every repeat and outer fold, divide the remaining participants into inner folds.
+inner_folds <- do.call(rbind, lapply(1:n_repeats, function(r) {
+  do.call(rbind, lapply(1:n_outer, function(k) {
+    fitting <- train_participants[train_participants[[paste0("outer_r", r)]] != k, ]
+    data.frame(
+      repeat_id  = r,
+      outer_fold = k,
+      id         = fitting$id,
+      class      = fitting$class,
+      gender     = fitting$gender,
+      group      = fitting$group,
+      inner_fold = assign_folds(fitting$group, n_inner)
+    )
+  }))
+}))
+
+# Purpose: stop if any inner fold is missing one of the four groups.
+stopifnot(all(table(inner_folds$repeat_id, inner_folds$outer_fold,
+                    inner_folds$inner_fold, inner_folds$group) > 0))
+
+# Purpose: count the healthy controls in every inner fold.
+inner_key <- paste(inner_folds$repeat_id, inner_folds$outer_fold, inner_folds$inner_fold)
+controls_per_fold <- tapply(inner_folds$class == 0, inner_key, sum)
+small_group_per_fold <- tapply(inner_folds$class == 0 & inner_folds$gender == 1,
+                               inner_key, sum)
+
+# Purpose: show the smallest and largest counts across all inner folds.
+inner_summary <- data.frame(
+  Measure = c("Number of inner folds",
+              "Healthy controls in an inner fold, smallest",
+              "Healthy controls in an inner fold, largest",
+              "Controls with gender code 1 in an inner fold, smallest",
+              "Controls with gender code 1 in an inner fold, largest"),
+  Count   = as.integer(c(length(controls_per_fold),
+                         min(controls_per_fold), max(controls_per_fold),
+                         min(small_group_per_fold), max(small_group_per_fold)))
+)
+autofit(flextable(inner_summary))
+```
+
+::: {.callout-note title="Interpretation"}
+There are 75 inner folds: five for each of the five outer folds, in each of
+the three repeats. Every inner fold contains all four combinations of study
+group and gender. Each holds 6 to 8 healthy controls, of whom only 2 or 3
+have gender code 1. Tuning values are therefore chosen from small numbers
+of controls, and the error curves used for tuning are expected to be
+uneven.
+:::
+
+## Saved files
+
+The prepared data are saved for the later documents. The test recordings
+are saved in their own file and are not opened again until the final
+evaluation. The folds are saved once, so every model uses the same
+divisions. @tbl-saved lists the files.
+
+```{r}
+#| label: tbl-saved
+#| tbl-cap: "Files saved in the processed-data folder."
+
+# Purpose: create the folder for processed data if it does not exist.
+out_dir <- "../02_data/processed"
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+# Purpose: save the training and test recordings in separate files.
+saveRDS(pd_train, file.path(out_dir, "train_recordings.rds"))
+saveRDS(pd_test,  file.path(out_dir, "test_recordings.rds"))
+
+# Purpose: save the outer folds (one column per repeat) and all inner folds together.
+saveRDS(list(outer = train_participants, inner = inner_folds),
+        file.path(out_dir, "folds.rds"))
+
+# Purpose: save the family and role of every column.
+write.csv(feature_dictionary, file.path(out_dir, "feature_dictionary.csv"),
+          row.names = FALSE)
+
+# Purpose: list what was saved and its size.
+saved <- data.frame(
+  File     = c("train_recordings.rds", "test_recordings.rds",
+               "folds.rds", "feature_dictionary.csv"),
+  Contents = c("Training recordings",
+               "Test recordings",
+               "Outer and inner folds for the training participants",
+               "Family and role of every column in the raw file"),
+  Size     = c(paste(nrow(pd_train), "recordings,", ncol(pd_train), "columns"),
+               paste(nrow(pd_test),  "recordings,", ncol(pd_test),  "columns"),
+               paste(nrow(train_participants), "participants,",
+                     n_repeats, "repeats"),
+               paste(nrow(feature_dictionary), "columns described"))
+)
+autofit(flextable(saved))
+```
+
+::: {.callout-note title="Interpretation"}
+The training file holds 495 recordings from 165 participants, and the test
+file holds 261 recordings from 87 participants. Both have 720 columns: the
+717 voice features kept as predictors, plus the participant identifier,
+the gender code and the study group. All later documents read these files
+and do not repeat the split or redraw the folds.
+:::
+
+## Session information
+The R version and package versions used to produce this document are
+recorded below, so the results can be reproduced.
+
+```{r}
+#| label: session-info
+
+# Purpose: record the R version and package versions used.
+sessionInfo()
+```
+

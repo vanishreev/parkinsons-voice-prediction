@@ -1,0 +1,8 @@
+project:
+  type: default
+  render:
+    - 03_code/prepdata.qmd
+    - 03_code/eda.qmd
+    - 03_code/modeling.qmd
+  execute-dir: file
+  output-dir: _rendered

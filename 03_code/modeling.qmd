@@ -1,0 +1,2476 @@
+---
+title: "Modeling"
+date: today
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+    toc-location: left
+    number-sections: true
+    code-fold: true
+    code-summary: "Show code"
+    code-tools: true
+    theme: cosmo
+    fig-width: 7
+    fig-height: 4.5
+    fig-dpi: 300
+    fig-align: center
+    tbl-cap-location: top
+    fig-cap-location: bottom
+---
+
+## Setup
+The packages are loaded and the input files are located. Only the training recordings, the saved folds and the feature dictionary are used. The test recordings are not opened anywhere in this document before the final evaluation.
+
+```{r}
+#| label: setup
+#| message: false
+
+# Purpose: load the packages for model fitting, tables and plots.
+library(glmnet)
+library(flextable)
+library(ggplot2)
+
+# Purpose: use one plain plot style throughout the document.
+theme_set(theme_minimal(base_size = 12))
+
+# Purpose: point to the input files and stop early if any is missing.
+train_file      <- "../02_data/processed/train_recordings.rds"
+folds_file      <- "../02_data/processed/folds.rds"
+dictionary_file <- "../02_data/processed/feature_dictionary.csv"
+stopifnot(file.exists(train_file), file.exists(folds_file), file.exists(dictionary_file))
+
+# Purpose: create the folder where fitted results are saved.
+results_dir <- "../04_results/models"
+dir.create(results_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+## Data and folds
+The training recordings and the saved cross-validation folds are read. The folds were drawn once in the data preparation document, so every model uses the same divisions.
+
+```{r}
+#| label: read-data
+
+# Purpose: read the training recordings, the folds and the feature dictionary.
+pd_train <- readRDS(train_file)
+folds    <- readRDS(folds_file)
+feature_dictionary <- read.csv(dictionary_file)
+predictor_names <- feature_dictionary$column[feature_dictionary$role == "predictor"]
+
+# Purpose: hold the features, study group, gender code and participant of every recording.
+X      <- as.matrix(pd_train[predictor_names])
+y      <- pd_train$class
+gender <- pd_train$gender
+ids    <- pd_train$id
+
+# Purpose: keep one row per participant, sorted by identifier, with its outer folds.
+part <- folds$outer[order(folds$outer$id), ]
+
+# Purpose: stop if the data and the folds do not describe the same participants.
+stopifnot(nrow(X) == 495, ncol(X) == 717,
+          nrow(part) == 165, setequal(part$id, ids))
+```
+
+## Shared functions
+Four small functions are used by every model. They compute the fitting weights, standardize the features, average recordings into one value per participant, and compute the balanced error.
+
+```{r}
+#| label: helpers
+
+# Purpose: give each class (or each class-by-gender cell) the same total weight.
+fit_weights <- function(class, gender, weighting) {
+  cell <- if (weighting == "class") as.character(class) else paste(class, gender)
+  w <- 1 / as.numeric(table(cell)[cell])
+  w / mean(w)
+}
+
+# Purpose: standardize x using the mean and standard deviation of the reference recordings.
+standardize_with <- function(x, reference) {
+  spread <- apply(reference, 2, sd)
+  spread[spread == 0] <- 1
+  scale(x, center = colMeans(reference), scale = spread)
+}
+
+# Purpose: average recording-level values into one row per participant, sorted by identifier.
+participant_mean <- function(values, id) {
+  rowsum(values, id) / as.vector(table(id))
+}
+
+# Purpose: compute the balanced error for each column of participant-level probabilities,
+# classifying as Parkinson's disease when the probability is above 0.5.
+balanced_error_by_column <- function(prob) {
+  truth <- part$class[match(rownames(prob), part$id)]
+  apply(prob > 0.5, 2, function(is_pd) {
+    mean(c(mean(is_pd[truth == 0]), mean(!is_pd[truth == 1])))
+  })
+}
+```
+
+## Nested cross-validation
+Two functions carry out the nested cross-validation for ridge, lasso and elastic-net logistic regression. The first fits a model on some recordings and returns participant-level probabilities for others. The second runs the five outer folds of one repeat. In each outer fold, the inner folds choose the penalty by balanced error, under the minimum rule and the one-standard-error rule, and the outer fold is then predicted at both choices.
+
+```{r}
+#| label: glmnet-engine
+
+# Purpose: fit on the fitting recordings and return participant-level probabilities
+# for the new recordings, one column per penalty value, with the coefficients.
+# Standardization and weights are learned from the fitting recordings only.
+# min_ratio sets how far below the largest penalty the grid reaches when the grid
+# is not supplied. When glmnet builds the grid, its first value gives coefficients
+# that are zero for practical purposes, so 101 values are requested and the first
+# is dropped, leaving 100.
+fit_and_score <- function(fit_rows, new_rows, weighting, alpha, lambda = NULL, min_ratio = 0.01) {
+  x_fit <- standardize_with(X[fit_rows, ], X[fit_rows, ])
+  x_new <- standardize_with(X[new_rows, ], X[fit_rows, ])
+  fit <- glmnet(x_fit, y[fit_rows], family = "binomial", alpha = alpha,
+                weights = fit_weights(y[fit_rows], gender[fit_rows], weighting),
+                lambda = lambda, nlambda = 101, lambda.min.ratio = min_ratio,
+                standardize = FALSE)
+  if (is.null(lambda)) lambda <- fit$lambda[-1]
+  prob <- predict(fit, newx = x_new, s = lambda, type = "response")
+  list(lambda = lambda,
+       prob   = participant_mean(prob, ids[new_rows]),
+       beta   = as.matrix(coef(fit, s = lambda))[-1, , drop = FALSE])
+}
+
+# Purpose: run the five outer folds of one repeat for one weighting and one alpha.
+run_glmnet <- function(r, weighting, alpha, min_ratio = 0.01) {
+  outer_col    <- paste0("outer_r", r)
+  outer_of_row <- part[[outer_col]][match(ids, part$id)]
+
+  by_fold <- lapply(1:5, function(k) {
+    # Purpose: fit on the participants outside outer fold k and score every participant.
+    fit_rows <- outer_of_row != k
+    full     <- fit_and_score(fit_rows, rep(TRUE, length(ids)), weighting, alpha,
+                              min_ratio = min_ratio)
+    in_fold  <- part[[outer_col]] == k
+
+    # Purpose: look up the inner fold of every recording outside outer fold k.
+    inner <- folds$inner[folds$inner$repeat_id == r & folds$inner$outer_fold == k, ]
+    inner_of_row <- inner$inner_fold[match(ids, inner$id)]
+
+    # Purpose: inner cross-validation, balanced error for each penalty and inner fold.
+    cv <- sapply(1:5, function(j) {
+      scored <- fit_and_score(fit_rows & inner_of_row != j, fit_rows & inner_of_row == j,
+                              weighting, alpha, full$lambda)
+      balanced_error_by_column(scored$prob)
+    })
+    cv_error <- rowMeans(cv)
+    cv_se    <- apply(cv, 1, sd) / sqrt(5)
+
+    # Purpose: choose the penalty. Minimum rule: lowest inner error, largest penalty on ties.
+    # One-standard-error rule: largest penalty within one standard error of that minimum.
+    i_min <- which(cv_error <= min(cv_error) + 1e-12)[1]
+    i_1se <- which(cv_error <= cv_error[i_min] + cv_se[i_min])[1]
+
+    # Purpose: list the features with a non-zero coefficient at a chosen penalty.
+    kept_features <- function(i, rule) {
+      feature <- rownames(full$beta)[full$beta[, i] != 0]
+      n <- length(feature)
+      data.frame(repeat_id = rep(r, n), weighting = rep(weighting, n),
+                 outer_fold = rep(k, n), rule = rep(rule, n), feature = feature)
+    }
+
+    list(
+      curves = data.frame(
+        repeat_id = r, weighting = weighting, outer_fold = k,
+        lambda = full$lambda,
+        n_features = colSums(full$beta != 0),
+        train_error = balanced_error_by_column(full$prob[!in_fold, , drop = FALSE]),
+        cv_error = cv_error, cv_se = cv_se,
+        is_min = seq_along(cv_error) == i_min,
+        is_1se = seq_along(cv_error) == i_1se
+      ),
+      predictions = data.frame(
+        repeat_id = r, weighting = weighting, outer_fold = k,
+        part[in_fold, c("id", "class", "gender")],
+        prob_min = full$prob[in_fold, i_min],
+        prob_1se = full$prob[in_fold, i_1se]
+      ),
+      selected = rbind(kept_features(i_min, "Minimum"),
+                       kept_features(i_1se, "One standard error"))
+    )
+  })
+
+  list(curves      = do.call(rbind, lapply(by_fold, `[[`, "curves")),
+       predictions = do.call(rbind, lapply(by_fold, `[[`, "predictions")),
+       selected    = do.call(rbind, lapply(by_fold, `[[`, "selected")))
+}
+
+# Purpose: run one model on one repeat under both weightings, timed.
+# The result is saved and reloaded on later runs.
+run_saved <- function(name, r, alpha, min_ratio = 0.01) {
+  file <- file.path(results_dir, paste0(name, "_r", r, ".rds"))
+  if (file.exists(file)) return(readRDS(file))
+  started <- Sys.time()
+  runs <- lapply(c("class", "class_gender"),
+                 function(w) run_glmnet(r, w, alpha, min_ratio))
+  out <- list(
+    curves      = do.call(rbind, lapply(runs, `[[`, "curves")),
+    predictions = do.call(rbind, lapply(runs, `[[`, "predictions")),
+    selected    = do.call(rbind, lapply(runs, `[[`, "selected")),
+    minutes     = as.numeric(difftime(Sys.time(), started, units = "mins"))
+  )
+  saveRDS(out, file)
+  out
+}
+```
+
+## Ridge logistic regression
+Ridge logistic regression is run first, on one repeat and under both weightings, and the run is timed.  The penalty grid for ridge reaches down to one ten-thousandth of its largest value. The default range was tried first and was too narrow: in one outer fold the chosen penalty was the smallest value tried. The time decides whether one or three repeats are used for all models. The result is saved, so the fit is not repeated when the document is rendered again. @tbl-ridge-timing reports the run.
+
+```{r}
+#| label: tbl-ridge-timing
+#| tbl-cap: "Ridge logistic regression on repeat 1: size and duration of the run."
+
+# Purpose: load the saved result if it exists; otherwise fit, time and save it.
+ridge_file <- file.path(results_dir, "ridge_r1.rds")
+if (file.exists(ridge_file)) {
+  ridge <- readRDS(ridge_file)
+} else {
+  started <- Sys.time()
+  runs <- lapply(c("class", "class_gender"),
+                 function(w) run_glmnet(r = 1, weighting = w, alpha = 0, min_ratio = 1e-4))
+  ridge <- list(
+    curves      = do.call(rbind, lapply(runs, `[[`, "curves")),
+    predictions = do.call(rbind, lapply(runs, `[[`, "predictions")),
+    minutes     = as.numeric(difftime(Sys.time(), started, units = "mins"))
+  )
+  saveRDS(ridge, ridge_file)
+}
+
+# Purpose: count the outer folds whose chosen penalty sits at the smallest value tried.
+smallest  <- ave(ridge$curves$lambda, ridge$curves$weighting, ridge$curves$outer_fold, FUN = min)
+at_edge   <- sum(ridge$curves$is_min & ridge$curves$lambda == smallest)
+
+# Purpose: report the size and duration of the run.
+ridge_timing <- data.frame(
+  Item  = c("Weightings", "Outer folds", "Model fits (one full fit and five inner fits per outer fold)",
+            "Penalty values per fit", "Participants predicted in outer folds, per weighting",
+            "Outer folds with the minimum-rule penalty at the smallest value tried",
+            "Duration (minutes)"),
+  Value = c(2, 5, 2 * 5 * 6, length(unique(ridge$curves$lambda[ridge$curves$outer_fold == 1 &
+                                             ridge$curves$weighting == "class"])),
+            sum(ridge$predictions$weighting == "class"), at_edge,
+            sprintf("%.1f", ridge$minutes))
+)
+autofit(flextable(ridge_timing))
+```
+
+@fig-ridge-tuning shows how the penalty was chosen in each outer fold. The penalty grows from left to right.
+
+```{r}
+#| label: fig-ridge-tuning
+#| fig-cap: "Ridge logistic regression: balanced error against the penalty, for each outer fold and weighting. Red is the inner cross-validation error with bars of one standard error. Blue is the error on the participants used for fitting. The solid vertical line marks the penalty chosen by the minimum rule and the dashed line the penalty chosen by the one-standard-error rule."
+#| fig-width: 10
+#| fig-height: 6
+
+# Purpose: draw the tuning curves of one model, one panel per outer fold and weighting.
+plot_tuning <- function(curves) {
+  curves$weighting_label <- ifelse(curves$weighting == "class",
+                                   "Class balanced", "Class + gender balanced")
+  curves$fold_label <- paste("Outer fold", curves$outer_fold)
+
+  # Purpose: collect the penalty chosen by each rule in each panel.
+  chosen <- rbind(
+    data.frame(curves[curves$is_min, c("weighting_label", "fold_label", "lambda")],
+               Rule = "Minimum"),
+    data.frame(curves[curves$is_1se, c("weighting_label", "fold_label", "lambda")],
+               Rule = "One standard error")
+  )
+
+  ggplot(curves, aes(x = log(lambda))) +
+    geom_errorbar(aes(ymin = cv_error - cv_se, ymax = cv_error + cv_se),
+                  colour = "grey75", width = 0) +
+    geom_line(aes(y = cv_error, colour = "Inner cross-validation")) +
+    geom_line(aes(y = train_error, colour = "Fitting participants")) +
+    geom_vline(data = chosen, aes(xintercept = log(lambda), linetype = Rule)) +
+    facet_grid(weighting_label ~ fold_label) +
+    scale_colour_manual(values = c("Inner cross-validation" = "firebrick",
+                                   "Fitting participants" = "steelblue")) +
+    labs(x = "log(penalty)", y = "Balanced error", colour = NULL, linetype = NULL) +
+    theme(legend.position = "bottom")
+}
+
+plot_tuning(ridge$curves[ridge$curves$repeat_id == 1, ])
+```
+The models chosen in the inner folds are now judged on the outer folds, which took no part in fitting or tuning. @tbl-ridge-results gives the mean of each measure over the five outer folds, with its standard error in brackets.
+
+```{r}
+#| label: tbl-ridge-results
+#| tbl-cap: "Ridge logistic regression on the outer validation folds: mean over five folds, standard error in brackets."
+
+# Purpose: put the predictions of both selection rules in one long table.
+long_predictions <- function(predictions) {
+  keep <- predictions[c("repeat_id", "weighting", "outer_fold", "id", "class", "gender")]
+  rbind(data.frame(keep, rule = "Minimum",            prob = predictions$prob_min),
+        data.frame(keep, rule = "One standard error", prob = predictions$prob_1se))
+}
+
+# Purpose: compute the six measures for one set of participants.
+metrics_one <- function(class, prob) {
+  is_pd <- prob > 0.5
+  controls_error <- mean(is_pd[class == 0])
+  pd_error       <- mean(!is_pd[class == 1])
+  c(balanced_error    = (controls_error + pd_error) / 2,
+    auc               = (mean(rank(prob)[class == 1]) - (sum(class == 1) + 1) / 2) / sum(class == 0),
+    controls_error    = controls_error,
+    pd_error          = pd_error,
+    accuracy          = mean(is_pd == (class == 1)),
+    balanced_accuracy = 1 - (controls_error + pd_error) / 2)
+}
+
+# Purpose: compute the measures in every outer fold, for each weighting and rule.
+fold_metrics <- function(predictions) {
+  long   <- long_predictions(predictions)
+  groups <- split(long, list(long$repeat_id, long$weighting, long$rule, long$outer_fold),
+                  drop = TRUE)
+  out <- do.call(rbind, lapply(groups, function(g) {
+    data.frame(g[1, c("repeat_id", "weighting", "rule", "outer_fold")],
+               t(metrics_one(g$class, g$prob)))
+  }))
+  rownames(out) <- NULL
+  out
+}
+
+# Purpose: summarise the fold values as mean (standard error) for each weighting and rule.
+metrics_table <- function(fm) {
+  labels <- c(balanced_error = "Balanced error", auc = "ROC AUC",
+              controls_error = "Controls error", pd_error = "PD error",
+              accuracy = "Accuracy", balanced_accuracy = "Balanced accuracy")
+  out <- do.call(rbind, lapply(split(fm, list(fm$weighting, fm$rule), drop = TRUE), function(g) {
+    cells <- sapply(names(labels), function(m) {
+      sprintf("%.3f (%.3f)", mean(g[[m]]), sd(g[[m]]) / sqrt(nrow(g)))
+    })
+    data.frame(Weighting = ifelse(g$weighting[1] == "class",
+                                  "Class balanced", "Class + gender balanced"),
+               Rule = g$rule[1], t(cells))
+  }))
+  rownames(out) <- NULL
+  names(out)[-(1:2)] <- labels
+  out
+}
+
+ridge_folds <- fold_metrics(ridge$predictions)
+autofit(flextable(metrics_table(ridge_folds)))
+```
+
+@tbl-ridge-confusion counts the correct and incorrect predictions, pooled over the five outer folds, so every training participant appears once in each row.
+
+```{r}
+#| label: tbl-ridge-confusion
+#| tbl-cap: "Ridge logistic regression: predictions for the 165 training participants, pooled over the outer folds."
+
+# Purpose: count correct and incorrect predictions for each weighting and rule.
+confusion_table <- function(predictions) {
+  long <- long_predictions(predictions)
+  out <- do.call(rbind, lapply(split(long, list(long$weighting, long$rule), drop = TRUE), function(g) {
+    is_pd <- g$prob > 0.5
+    data.frame(
+      Weighting = ifelse(g$weighting[1] == "class", "Class balanced", "Class + gender balanced"),
+      Rule = g$rule[1],
+      "Controls predicted as controls" = sum(!is_pd & g$class == 0),
+      "Controls predicted as PD"       = sum(is_pd  & g$class == 0),
+      "PD predicted as controls"       = sum(!is_pd & g$class == 1),
+      "PD predicted as PD"             = sum(is_pd  & g$class == 1),
+      check.names = FALSE
+    )
+  }))
+  rownames(out) <- NULL
+  out
+}
+
+autofit(flextable(confusion_table(ridge$predictions)))
+```
+
+::: {.callout-note title="Interpretation"}
+Ridge logistic regression separates the study groups clearly better than chance. Its balanced error on participants it had not seen is about 0.24, where guessing would give 0.50, and its ROC AUC is about 0.84.
+
+The four versions cannot be told apart. Their balanced errors run from 0.235 to 0.270, and these differences are smaller than the standard errors. The tuning curves explain why: the inner error is nearly flat across the whole range of penalties, so a heavily penalized model does about as well as a lightly penalized one.
+
+The weighting changes which mistakes are made more than how many. With class and gender weights, more controls are recognised (35 of 42 against 31 of 42 under the one-standard-error rule) and fewer patients (86 of 123 against 89 of 123). The balanced error is unchanged.
+
+These figures come from one division into five folds, each holding only 8 or 9 controls, so they are imprecise. A single control changes the Controls error of a fold by about 12 points.
+:::
+
+## Lasso logistic regression
+The lasso uses a penalty that sets some coefficients exactly to zero, so it selects features as well as shrinking them. It is run on the same folds and under both weightings. @fig-lasso-tuning shows how the penalty was chosen in each outer fold.
+
+```{r}
+#| label: fig-lasso-tuning
+#| fig-cap: "Lasso logistic regression: balanced error against the penalty, for each outer fold and weighting. Red is the inner cross-validation error with bars of one standard error. Blue is the error on the participants used for fitting. The solid vertical line marks the penalty chosen by the minimum rule and the dashed line the penalty chosen by the one-standard-error rule."
+#| fig-width: 10
+#| fig-height: 6
+
+# Purpose: run the lasso on repeat 1, or load the saved result.
+lasso <- run_saved("lasso", r = 1, alpha = 1)
+
+plot_tuning(lasso$curves)
+```
+@tbl-lasso-run reports the run and the number of features the lasso kept.
+
+```{r}
+#| label: tbl-lasso-run
+#| tbl-cap: "Lasso logistic regression on repeat 1: duration, a check on the penalty range, and the number of features kept in the five outer folds."
+
+# Purpose: count the outer folds whose chosen penalty sits at the smallest value tried.
+smallest <- ave(lasso$curves$lambda, lasso$curves$weighting, lasso$curves$outer_fold, FUN = min)
+at_edge  <- sum(lasso$curves$is_min & lasso$curves$lambda == smallest)
+
+# Purpose: give the smallest and largest number of features kept, for a weighting and rule.
+kept_range <- function(weighting, chosen) {
+  n <- lasso$curves$n_features[lasso$curves$weighting == weighting & chosen]
+  paste(min(n), "to", max(n))
+}
+
+lasso_run <- data.frame(
+  Item  = c("Duration (minutes)",
+            "Outer folds with the minimum-rule penalty at the smallest value tried",
+            "Features kept, class balanced, minimum rule",
+            "Features kept, class balanced, one-standard-error rule",
+            "Features kept, class + gender balanced, minimum rule",
+            "Features kept, class + gender balanced, one-standard-error rule"),
+  Value = c(sprintf("%.1f", lasso$minutes), at_edge,
+            kept_range("class", lasso$curves$is_min),
+            kept_range("class", lasso$curves$is_1se),
+            kept_range("class_gender", lasso$curves$is_min),
+            kept_range("class_gender", lasso$curves$is_1se))
+)
+autofit(flextable(lasso_run))
+```
+
+@tbl-lasso-results gives the measures on the outer folds and @tbl-lasso-confusion the pooled counts.
+
+```{r}
+#| label: tbl-lasso-results
+#| tbl-cap: "Lasso logistic regression on the outer validation folds: mean over five folds, standard error in brackets."
+
+lasso_folds <- fold_metrics(lasso$predictions)
+autofit(flextable(metrics_table(lasso_folds)))
+```
+
+```{r}
+#| label: tbl-lasso-confusion
+#| tbl-cap: "Lasso logistic regression: predictions for the 165 training participants, pooled over the outer folds."
+
+autofit(flextable(confusion_table(lasso$predictions)))
+```
+
+::: {.callout-note title="Interpretation"}
+The lasso reaches about the same balanced error as ridge while keeping only a small part of the 717 features. Under the minimum rule the balanced error is 0.235 with class weights and 0.194 with class + gender weights, compared with 0.238 and 0.240 for ridge. The lower value of 0.194 is the best result so far, but the difference from ridge is about the size of one standard error and rests on a single repeat, so it is not yet evidence that the lasso is better.
+
+The one standard error rule gives sparser models and higher error. With class + gender weights it keeps only 4 to 16 features and the balanced error rises to 0.303, with 39 of 123 PD participants classified as controls. A model that small loses real signal.
+
+Controls remain harder to classify than PD participants. Between 9 and 12 of the 42 controls are classified as PD in every setting, the same pattern seen with ridge.
+:::
+
+### Lasso coefficient profile
+The chunk refits the lasso on the fitting participants of outer fold 1 under each weighting and draws each coefficient against the penalty. Features kept at the one standard error penalty are coloured (at most five per weighting); all other features are grey. Vertical lines mark the two chosen penalties. Coefficients are on the standardized scale.
+
+```{r}
+#| label: fig-lasso-profile
+#| fig-cap: "Lasso coefficient profiles for outer fold 1 of repeat 1, one panel per weighting. Each panel shows one fit."
+#| fig-width: 10
+#| fig-height: 7
+
+# Use the participants outside outer fold 1 as the fitting participants.
+fold <- 1
+fit_rows <- which(ids %in% part$id[part$outer_r1 != fold])
+weighting_labels <- c(class = "Class balanced", class_gender = "Class + gender balanced")
+
+# Refit one weighting and return its coefficient paths, highlighted features and chosen penalties.
+profile_one <- function(w) {
+  profile <- fit_and_score(fit_rows, fit_rows, weighting = w, alpha = 1)
+  chosen <- subset(lasso$curves, weighting == w & outer_fold == fold)
+  stopifnot(isTRUE(all.equal(profile$lambda, chosen$lambda)))
+  lambda_min <- chosen$lambda[chosen$is_min]
+  lambda_1se <- chosen$lambda[chosen$is_1se]
+
+  beta <- profile$beta
+  size_1se <- abs(beta[, which(chosen$is_1se)])
+  ever <- rowSums(beta != 0) > 0
+  paths <- data.frame(
+    weighting = weighting_labels[[w]],
+    feature = rep(rownames(beta)[ever], times = ncol(beta)),
+    log_lambda = rep(log(profile$lambda), each = sum(ever)),
+    coefficient = as.vector(beta[ever, ])
+  )
+
+  list(
+    # Keep the penalties from just below the minimum-rule value upwards.
+    paths = subset(paths, log_lambda >= log(lambda_min) - 1),
+    top = names(head(sort(size_1se[size_1se > 0], decreasing = TRUE), 5)),
+    lines = data.frame(weighting = weighting_labels[[w]],
+                       rule = c("Minimum", "One standard error"),
+                       log_lambda = log(c(lambda_min, lambda_1se)))
+  )
+}
+
+# Combine the two weightings and fix the panel order.
+profiles <- lapply(names(weighting_labels), profile_one)
+paths <- do.call(rbind, lapply(profiles, `[[`, "paths"))
+lines <- do.call(rbind, lapply(profiles, `[[`, "lines"))
+top <- unique(unlist(lapply(profiles, `[[`, "top")))
+paths$weighting <- factor(paths$weighting, levels = weighting_labels)
+lines$weighting <- factor(lines$weighting, levels = weighting_labels)
+
+ggplot(paths, aes(log_lambda, coefficient, group = feature)) +
+  geom_line(data = subset(paths, !feature %in% top), colour = "grey80", linewidth = 0.3) +
+  geom_line(data = subset(paths, feature %in% top), aes(colour = feature), linewidth = 0.8) +
+  geom_vline(data = lines, aes(xintercept = log_lambda, linetype = rule)) +
+  facet_wrap(~ weighting, ncol = 1, scales = "free") +
+  scale_colour_brewer(palette = "Paired") +
+  guides(colour = guide_legend(ncol = 2)) +
+  labs(x = "log(penalty)", y = "Standardized coefficient", colour = NULL, linetype = NULL) +
+  theme(legend.position = "bottom", legend.box = "vertical")
+```
+::: {.callout-note title="Interpretation"}
+Each line shows how one coefficient changes as the penalty is relaxed from right to left. The coloured lines are the features with the largest coefficients at the one standard error penalty (dashed line), at most five per panel. At the minimum-rule penalty (solid line) many more features have entered.
+
+Four of the five highlighted features are the same under both weightings: mean_MFCC_2nd_coef, std_8th_delta_delta, std_9th_delta and tqwt_maxValue_dec_12. The fifth is tqwt_stdValue_dec_12 with class weights and tqwt_entropy_shannon_dec_17 with class + gender weights. In this fold the weighting changes little about which features the lasso keeps first.
+
+In both panels std_8th_delta_delta returns to zero near the minimum-rule penalty, and other features that carry similar information take its place. This is expected when many features are near-copies of each other, and it explains why the set of selected features changes from fold to fold. The figure shows one fit per weighting; a feature seen here is not necessarily selected in the other folds.
+:::
+
+## Adaptive lasso
+The adaptive lasso gives each feature its own penalty, equal to one over the absolute ridge coefficient raised to a power. The ridge starting fit and its penalty are chosen again inside every fit, using only the fitting participants of that fit. The power (0.5, 1 or 2) and the penalty are tuned together.
+
+```{r}
+#| label: adaptive-lasso-engine
+
+# Powers tried for the feature-specific penalties.
+gammas <- c(0.5, 1, 2)
+
+# Fit a ridge path on the fitting rows, choose its penalty by cross-validation over the
+# folds in `plan` (minimum rule), and return the ridge coefficients at that penalty.
+ridge_start <- function(fit_rows, plan, weighting) {
+  full <- fit_and_score(fit_rows, fit_rows, weighting, alpha = 0, min_ratio = 1e-4)
+  cv <- sapply(sort(unique(plan$fold)), function(f) {
+    held <- fit_rows[ids[fit_rows] %in% plan$id[plan$fold == f]]
+    balanced_error_by_column(
+      fit_and_score(setdiff(fit_rows, held), held, weighting, alpha = 0,
+                    lambda = full$lambda, min_ratio = 1e-4)$prob)
+  })
+  cv_error <- rowMeans(cv)
+  full$beta[, which(cv_error <= min(cv_error) + 1e-12)[1]]
+}
+
+# Fit a lasso path on features multiplied by `scale_by`, which is the same as giving
+# feature j the penalty lambda / scale_by[j]. Coefficients are returned on the standardized scale.
+# alpha = 1 is the lasso; a smaller alpha gives an elastic net on the rescaled features.
+adaptive_path <- function(fit_rows, new_rows, weighting, scale_by, lambda = NULL, alpha = 1) {
+  x_fit <- sweep(standardize_with(X[fit_rows, ], X[fit_rows, ]), 2, scale_by, "*")
+  x_new <- sweep(standardize_with(X[new_rows, ], X[fit_rows, ]), 2, scale_by, "*")
+  fit <- glmnet(x_fit, y[fit_rows], family = "binomial", alpha = alpha,
+                weights = fit_weights(y[fit_rows], gender[fit_rows], weighting),
+                lambda = lambda, nlambda = 101, lambda.min.ratio = 0.01,
+                standardize = FALSE)
+  if (is.null(lambda)) lambda <- fit$lambda[-1]
+  prob <- predict(fit, newx = x_new, s = lambda, type = "response")
+  list(lambda = lambda, prob = participant_mean(prob, ids[new_rows]),
+       beta = as.matrix(coef(fit, s = lambda))[-1, , drop = FALSE] * scale_by)
+}
+
+# One adaptive fit: starting fit on the fitting rows, then one path per power.
+# The starting coefficients are divided by the average of the non-zero ones, so only their
+# relative size sets the penalties and the penalty grid stays comparable between fits.
+# A ridge start has no zero coefficients, so for it this is the plain average.
+# The defaults give the adaptive lasso with a ridge start.
+adaptive_fit <- function(fit_rows, plan, new_rows, weighting, lambdas = NULL,
+                         alpha = 1, start_fun = ridge_start) {
+  start <- abs(start_fun(fit_rows, plan, weighting))
+  start <- start / mean(start[start > 0])
+  lapply(seq_along(gammas), function(g)
+    adaptive_path(fit_rows, new_rows, weighting, scale_by = start^gammas[g],
+                  lambda = lambdas[[g]], alpha = alpha))
+}
+
+# Nested cross-validation of an adaptive model for one repeat and one weighting.
+# fit_fun makes one adaptive fit; the default is the adaptive lasso.
+run_adaptive <- function(r, weighting, fit_fun = adaptive_fit) {
+  fold_of_part <- part[[paste0("outer_r", r)]]
+
+  by_fold <- lapply(1:5, function(k) {
+    # Fitting participants of outer fold k and their saved inner folds.
+    plan <- folds$inner[folds$inner$repeat_id == r & folds$inner$outer_fold == k,
+                        c("id", "inner_fold")]
+    names(plan) <- c("id", "fold")
+    stopifnot(setequal(plan$id, part$id[fold_of_part != k]))
+    train_rows <- which(ids %in% plan$id)
+
+    # Fit on all fitting participants and score every participant.
+    full <- fit_fun(train_rows, plan, seq_along(ids), weighting)
+    lambdas <- lapply(full, `[[`, "lambda")
+
+    # Inner cross-validation: the ridge start is tuned on the four remaining inner folds.
+    cv <- lapply(1:5, function(j) {
+      held <- train_rows[ids[train_rows] %in% plan$id[plan$fold == j]]
+      fits <- fit_fun(setdiff(train_rows, held), plan[plan$fold != j, ],
+                      held, weighting, lambdas)
+      lapply(fits, function(f) balanced_error_by_column(f$prob))
+    })
+
+    # Collect the error curves for every power.
+    in_train <- rownames(full[[1]]$prob) %in% plan$id
+    curves <- do.call(rbind, lapply(seq_along(gammas), function(g) {
+      fold_errors <- sapply(cv, function(one) one[[g]])
+      data.frame(repeat_id = r, weighting = weighting, outer_fold = k, gamma = gammas[g],
+                 lambda = full[[g]]$lambda,
+                 n_features = colSums(full[[g]]$beta != 0),
+                 train_error = balanced_error_by_column(full[[g]]$prob[in_train, , drop = FALSE]),
+                 cv_error = rowMeans(fold_errors),
+                 cv_se = apply(fold_errors, 1, sd) / sqrt(5))
+    }))
+
+    # Minimum rule: lowest inner error over all powers and penalties.
+    # One standard error rule: same power, heaviest penalty within one standard error.
+    best <- which(curves$cv_error <= min(curves$cv_error) + 1e-12)[1]
+    same_gamma <- curves$gamma == curves$gamma[best]
+    one_se <- which(same_gamma & curves$cv_error <= curves$cv_error[best] + curves$cv_se[best])[1]
+    curves$gamma_chosen <- same_gamma
+    curves$is_min <- seq_len(nrow(curves)) == best
+    curves$is_1se <- seq_len(nrow(curves)) == one_se
+
+    # Locate the chosen fit and its two penalty positions.
+    chosen <- full[[match(curves$gamma[best], gammas)]]
+    i_min <- best - which(same_gamma)[1] + 1
+    i_1se <- one_se - which(same_gamma)[1] + 1
+
+    # Predictions for the held-out participants of outer fold k.
+    held_out <- part[fold_of_part == k, c("id", "class", "gender")]
+    predictions <- data.frame(repeat_id = r, weighting = weighting, outer_fold = k, held_out,
+                              prob_min = chosen$prob[as.character(held_out$id), i_min],
+                              prob_1se = chosen$prob[as.character(held_out$id), i_1se])
+
+    # Features kept under each rule.
+    kept <- function(rule, i) {
+      feature <- rownames(chosen$beta)[chosen$beta[, i] != 0]
+      if (length(feature) == 0) return(NULL)
+      data.frame(repeat_id = r, weighting = weighting, outer_fold = k, rule = rule, feature = feature)
+    }
+
+    list(curves = curves, predictions = predictions,
+         selected = rbind(kept("min", i_min), kept("1se", i_1se)))
+  })
+
+  list(curves = do.call(rbind, lapply(by_fold, `[[`, "curves")),
+       predictions = do.call(rbind, lapply(by_fold, `[[`, "predictions")),
+       selected = do.call(rbind, lapply(by_fold, `[[`, "selected")))
+}
+```
+
+### Run
+The chunk runs the adaptive lasso on repeat 1 under both weightings, or loads the saved run. The table lists, for each outer fold, the chosen power, the number of features kept under each rule, and whether the minimum-rule penalty sits at the light end of the grid.
+
+```{r}
+#| label: tbl-adaptive-lasso-run
+#| tbl-cap: "Adaptive lasso on repeat 1: chosen power and number of features kept in each outer fold."
+
+# Load the saved run, or fit both weightings, time them and save.
+adaptive_file <- file.path(results_dir, "adaptive_lasso_r1.rds")
+if (file.exists(adaptive_file)) {
+  adaptive_lasso <- readRDS(adaptive_file)
+} else {
+  started <- Sys.time()
+  runs <- lapply(c("class", "class_gender"), function(w) run_adaptive(r = 1, weighting = w))
+  adaptive_lasso <- list(
+    curves = do.call(rbind, lapply(runs, `[[`, "curves")),
+    predictions = do.call(rbind, lapply(runs, `[[`, "predictions")),
+    selected = do.call(rbind, lapply(runs, `[[`, "selected")))
+  adaptive_lasso$minutes <- as.numeric(difftime(Sys.time(), started, units = "mins"))
+  saveRDS(adaptive_lasso, adaptive_file)
+}
+
+# Flag a minimum-rule penalty that is the lightest value tried for its power.
+curves <- adaptive_lasso$curves
+curves$lightest <- ave(curves$lambda, curves$weighting, curves$outer_fold, curves$gamma, FUN = min)
+at_min <- subset(curves, is_min)
+at_1se <- subset(curves, is_1se)
+
+# One row per weighting and outer fold.
+run_table <- merge(
+  data.frame(at_min[c("weighting", "outer_fold", "gamma")],
+             features_min = at_min$n_features,
+             at_edge = ifelse(at_min$lambda == at_min$lightest, "Yes", "No")),
+  data.frame(at_1se[c("weighting", "outer_fold")], features_1se = at_1se$n_features),
+  by = c("weighting", "outer_fold"))
+run_table$weighting <- ifelse(run_table$weighting == "class",
+                              "Class balanced", "Class + gender balanced")
+run_table <- run_table[c("weighting", "outer_fold", "gamma", "features_min", "features_1se", "at_edge")]
+
+flextable(run_table) |>
+  set_header_labels(weighting = "Weighting", outer_fold = "Outer fold", gamma = "Chosen power",
+                    features_min = "Features kept, minimum rule",
+                    features_1se = "Features kept, one standard error rule",
+                    at_edge = "Minimum-rule penalty at grid edge") |>
+  autofit()
+```
+
+The run took `r round(adaptive_lasso$minutes, 1)` minutes.
+
+::: {.callout-note title="Interpretation"}
+The run finishes in under a minute, and no outer fold has its chosen penalty at the edge of the grid.
+
+The chosen power differs from fold to fold: 0.5 in four cases, 1 in two and 2 in four. No value is clearly preferred, which means the inner error is nearly the same for all three powers and the choice is driven mostly by which participants fall in each fold.
+
+Under the minimum rule the adaptive lasso keeps 10 to 68 features, fewer than the 19 to 116 kept by the lasso. Under the one standard error rule it keeps 4 to 32 features, similar to the lasso. The number of features still varies widely between folds, so the selected set remains unstable.
+:::
+
+### Tuning curves
+The chunk draws the error curves for the power chosen in each outer fold, in the same layout as the earlier tuning plots.
+
+```{r}
+#| label: fig-adaptive-lasso-tuning
+#| fig-cap: "Adaptive lasso tuning curves on repeat 1, shown for the power chosen in each outer fold."
+#| fig-width: 10
+#| fig-height: 6
+
+# Keep the curve of the chosen power in each outer fold and draw it.
+plot_tuning(subset(adaptive_lasso$curves, gamma_chosen))
+```
+::: {.callout-note title="Interpretation"}
+In every panel the inner cross-validation error rises sharply at heavy penalties, where too few features remain, and is nearly flat elsewhere, between about 0.20 and 0.30. The grey bands are wider than the small dips in the curve, so the position of the minimum is uncertain and the two rules can sit far apart.
+
+At light penalties the error on the fitting participants falls close to zero while the inner error does not improve. The model is then fitting noise in the fitting participants, which is why the minimum rule alone is not relied upon.
+
+The penalty scale differs between panels because the chosen power differs, so penalty values should be compared within a panel only.
+:::
+
+### Results on the outer folds
+The chunk computes the metrics in each outer validation fold and reports the mean and standard error over the five folds for each weighting and selection rule.
+
+```{r}
+#| label: tbl-adaptive-lasso-results
+#| tbl-cap: "Adaptive lasso on repeat 1: mean (standard error) of each metric over the five outer validation folds."
+
+# Compute the metrics per outer fold, then summarise them per weighting and rule.
+adaptive_lasso_folds <- fold_metrics(adaptive_lasso$predictions)
+flextable(metrics_table(adaptive_lasso_folds)) |> autofit()
+```
+
+### Confusion counts
+The chunk pools the predictions of the five outer validation folds and counts correct and incorrect classifications for each weighting and selection rule.
+
+```{r}
+#| label: tbl-adaptive-lasso-confusion
+#| tbl-cap: "Adaptive lasso on repeat 1: confusion counts pooled over the five outer validation folds (42 controls, 123 PD participants)."
+
+# Count the pooled outer-fold predictions by true and predicted class.
+flextable(confusion_table(adaptive_lasso$predictions)) |> autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+Under the minimum rule the adaptive lasso has a balanced error of 0.198 with class weights and 0.201 with class + gender weights. In both cases 33 of 42 controls and about 100 of 123 PD participants are classified correctly. These are the lowest errors so far together with the lasso under class + gender weights (0.194), and unlike the lasso the result is nearly the same under both weightings.
+
+The one standard error rule gives higher error, as for the other models: 0.232 with class weights and 0.301 with class + gender weights. In the second case 15 of 42 controls are classified as PD.
+
+The differences between the adaptive lasso, the lasso and ridge amount to a few participants and are about the size of one standard error. On one repeat they do not show that one model is better than another.
+:::
+
+## Group lasso
+
+The group lasso keeps or removes whole feature families. This chunk labels every feature with its family and defines one group lasso fit along a grid of penalty values.
+
+The eight families are those named in the first header row of the raw file. Features are standardized inside every fit as for the other models, and the penalty on a family is the square root of its number of features times the size of its coefficients. The families are not orthonormalized, because the TQWT family has more features (397) than a fit has recordings.
+
+```{r}
+#| label: group-lasso-engine
+#| message: false
+
+library(grpnet)
+
+# Purpose: label every feature with its family, in the column order of X.
+family_sizes <- c("Baseline Features" = 21, "Intensity Parameters" = 3,
+                  "Formant Frequencies" = 4, "Bandwidth Parameters" = 4,
+                  "Vocal Fold" = 22, "MFCC" = 84,
+                  "Wavelet Features" = 182, "TQWT Features" = 397)
+family <- factor(rep(names(family_sizes), family_sizes), levels = names(family_sizes))
+
+# Check: the first and last feature of every family match the raw file header.
+stopifnot(
+  length(family) == ncol(X),
+  tapply(colnames(X), family, head, 1) ==
+    c("PPE", "minIntensity", "f1", "b1", "GQ_prc5_95", "mean_Log_energy",
+      "Ea", "tqwt_energy_dec_1"),
+  tapply(colnames(X), family, tail, 1) ==
+    c("meanHarmToNoiseHarmonicity", "meanIntensity", "f4", "b4", "IMF_NSR_entropy",
+      "std_12th_delta_delta", "app_LT_TKEO_std_10_coef", "tqwt_kurtosisValue_dec_36")
+)
+
+# Purpose: fit the group lasso on fit_rows along a penalty grid and predict new_rows.
+# Features are standardized here, so grpnet's own scaling and orthonormalizing are off.
+# Without a supplied grid, grpnet's first value (an empty model) is dropped.
+group_path <- function(fit_rows, new_rows, weighting, lambda = NULL) {
+  x_fit <- standardize_with(X[fit_rows, ], X[fit_rows, ])
+  x_new <- standardize_with(X[new_rows, ], X[fit_rows, ])
+  fit <- grpnet(x_fit, factor(y[fit_rows]), group = family, family = "binomial",
+                weights = fit_weights(y[fit_rows], gender[fit_rows], weighting),
+                lambda = lambda, nlambda = 101, lambda.min.ratio = 0.01,
+                standardized = FALSE, orthogonalized = FALSE)
+  keep <- if (is.null(lambda)) -1 else seq_along(fit$lambda)
+  prob <- predict(fit, newx = x_new, type = "response")
+  stopifnot(nrow(prob) == length(new_rows), ncol(prob) == length(fit$lambda))
+  list(lambda = fit$lambda[keep],
+       prob = participant_mean(prob[, keep, drop = FALSE], ids[new_rows]),
+       beta = as.matrix(fit$beta)[, keep, drop = FALSE])
+}
+
+# Purpose: nested cross-validation of the group lasso for one repeat and one weighting.
+run_group <- function(r, weighting) {
+  fold_of_part <- part[[paste0("outer_r", r)]]
+  out <- lapply(1:5, function(k) {
+    # The saved inner folds of this outer fold; a participant never splits.
+    plan <- subset(folds$inner, repeat_id == r & outer_fold == k)
+    stopifnot(setequal(plan$id, part$id[fold_of_part != k]))
+    train_rows <- which(ids %in% plan$id)
+
+    # One fit on the outer training rows sets the grid and predicts everyone.
+    full <- group_path(train_rows, seq_along(ids), weighting)
+    prob_ids <- rownames(full$prob)
+    stopifnot(!is.null(prob_ids), as.character(part$id) %in% prob_ids)
+    in_train <- prob_ids %in% as.character(plan$id)
+
+    # Inner cross-validation on the same grid.
+    cv <- sapply(1:5, function(j) {
+      held <- train_rows[ids[train_rows] %in% plan$id[plan$inner_fold == j]]
+      balanced_error_by_column(
+        group_path(setdiff(train_rows, held), held, weighting, full$lambda)$prob)
+    })
+    cv_error <- rowMeans(cv)
+    cv_se <- apply(cv, 1, sd) / sqrt(ncol(cv))
+
+    # Minimum rule: lowest inner error, heaviest penalty on ties.
+    # 1-SE rule: heaviest penalty within one standard error of that minimum.
+    best <- which(cv_error <= min(cv_error) + 1e-12)[1]
+    one_se <- which(cv_error <= cv_error[best] + cv_se[best])[1]
+
+    curves <- data.frame(
+      repeat_id = r, weighting = weighting, outer_fold = k, lambda = full$lambda,
+      n_features = colSums(full$beta != 0),
+      n_families = colSums(rowsum(abs(full$beta), family, reorder = FALSE) > 0),
+      train_error = balanced_error_by_column(full$prob[in_train, , drop = FALSE]),
+      cv_error = cv_error, cv_se = cv_se,
+      is_min = seq_along(cv_error) == best, is_1se = seq_along(cv_error) == one_se)
+
+    held_out <- part[fold_of_part == k, ]
+    rows <- match(as.character(held_out$id), prob_ids)
+    predictions <- data.frame(
+      repeat_id = r, weighting = weighting, outer_fold = k, id = held_out$id,
+      class = held_out$class, gender = held_out$gender,
+      prob_min = full$prob[rows, best], prob_1se = full$prob[rows, one_se])
+
+    kept <- function(rule, column) {
+      f <- which(full$beta[, column] != 0)
+      data.frame(repeat_id = r, weighting = weighting, outer_fold = k, rule = rule,
+                 feature = colnames(X)[f], family = family[f])
+    }
+    list(curves = curves, predictions = predictions,
+         selected = rbind(kept("min", best), kept("1se", one_se)))
+  })
+  list(curves = do.call(rbind, lapply(out, "[[", "curves")),
+       predictions = do.call(rbind, lapply(out, "[[", "predictions")),
+       selected = do.call(rbind, lapply(out, "[[", "selected")))
+}
+```
+
+### One-fit check
+One fit on the training participants outside outer fold 1 checks that the group lasso runs, how long it takes, and in which order the families enter the model.
+
+```{r}
+#| label: tbl-group-lasso-check
+#| tbl-cap: "One group lasso fit on the fitting participants of outer fold 1: step of the penalty grid at which each family enters."
+
+# Purpose: time one fit and confirm the predicted probability refers to PD.
+fold <- 1
+fit_rows <- which(ids %in% part$id[part$outer_r1 != fold])
+seconds <- system.time(check <- group_path(fit_rows, fit_rows, "class"))["elapsed"]
+train_error <- balanced_error_by_column(check$prob)
+stopifnot(min(train_error) < 0.5)
+
+# Purpose: list the step of the penalty grid at which each family enters.
+in_model <- rowsum(abs(check$beta), family, reorder = FALSE) > 0
+entry <- apply(in_model, 1, function(z) if (any(z)) which(z)[1] else NA)
+
+data.frame(Family = names(family_sizes), Features = as.integer(family_sizes),
+           `Enters at step` = entry, check.names = FALSE) |>
+  flextable() |>
+  autofit()
+```
+
+The fit took `r round(seconds, 1)` seconds for `r length(check$lambda)` penalty values. The training balanced error runs from `r round(max(train_error), 3)` to `r round(min(train_error), 3)` along the grid.
+
+::: {.callout-note title="Interpretation"}
+The group lasso runs in under one second per fit, and the 397-feature TQWT family causes no failure. Along the penalty grid the Intensity family enters first, followed by Formant, Baseline and MFCC, then Wavelet and TQWT, and last Vocal Fold and Bandwidth. A small family pays a small penalty, so early entry does not by itself show that a family is important. Training error reaches zero at the lightest penalties, which shows that the full feature set can fit the training recordings perfectly.
+:::
+
+### Run
+The group lasso is run on repeat 1 under both weightings. The table lists, per outer fold, how many families and features each rule keeps and whether the minimum-rule penalty sits at the light edge of the grid.
+
+```{r}
+#| label: tbl-group-lasso-run
+#| tbl-cap: "Group lasso on repeat 1: number of families and features kept in each outer fold."
+
+# Load the saved run, or fit both weightings, time them and save.
+group_lasso_file <- file.path(results_dir, "group_lasso_r1.rds")
+if (file.exists(group_lasso_file)) {
+  group_lasso <- readRDS(group_lasso_file)
+} else {
+  started <- Sys.time()
+  runs <- lapply(c("class", "class_gender"), function(w) run_group(r = 1, weighting = w))
+  group_lasso <- list(
+    curves = do.call(rbind, lapply(runs, `[[`, "curves")),
+    predictions = do.call(rbind, lapply(runs, `[[`, "predictions")),
+    selected = do.call(rbind, lapply(runs, `[[`, "selected")))
+  group_lasso$minutes <- as.numeric(difftime(Sys.time(), started, units = "mins"))
+  saveRDS(group_lasso, group_lasso_file)
+}
+
+# Flag a minimum-rule penalty that is the lightest value tried.
+curves <- group_lasso$curves
+curves$lightest <- ave(curves$lambda, curves$weighting, curves$outer_fold, FUN = min)
+at_min <- subset(curves, is_min)
+at_1se <- subset(curves, is_1se)
+
+# One row per weighting and outer fold.
+run_table <- merge(
+  data.frame(at_min[c("weighting", "outer_fold")],
+             families_min = at_min$n_families, features_min = at_min$n_features,
+             at_edge = ifelse(at_min$lambda == at_min$lightest, "Yes", "No")),
+  data.frame(at_1se[c("weighting", "outer_fold")],
+             families_1se = at_1se$n_families, features_1se = at_1se$n_features),
+  by = c("weighting", "outer_fold"))
+run_table$weighting <- ifelse(run_table$weighting == "class",
+                              "Class balanced", "Class + gender balanced")
+run_table <- run_table[c("weighting", "outer_fold", "families_min", "families_1se",
+                         "features_min", "features_1se", "at_edge")]
+
+flextable(run_table) |>
+  set_header_labels(weighting = "Weighting", outer_fold = "Outer fold",
+                    families_min = "Families kept, minimum rule",
+                    families_1se = "Families kept, one standard error rule",
+                    features_min = "Features kept, minimum rule",
+                    features_1se = "Features kept, one standard error rule",
+                    at_edge = "Minimum-rule penalty at grid edge") |>
+  autofit()
+```
+
+The run took `r round(group_lasso$minutes, 1)` minutes.
+
+::: {.callout-note title="Interpretation"}
+Under the minimum rule the chosen models keep 5 to 7 of the 8 families and 528 to 713 features. The group lasso can only keep or remove a whole family, so it does not produce a short list of features. No chosen penalty lies at the edge of the grid. Under the one standard error rule with class + gender weights the model size varies widely between folds, from 3 features (the Intensity family alone, outer fold 1) to 687.
+:::
+
+### Families kept
+The table counts in how many of the five outer folds each family is kept, for each weighting and rule.
+
+```{r}
+#| label: tbl-group-lasso-families
+#| tbl-cap: "Group lasso on repeat 1: number of outer folds, out of five, in which each family is kept."
+
+# Purpose: count the outer folds in which each family is in the chosen model.
+kept_families <- unique(group_lasso$selected[, c("weighting", "outer_fold", "rule", "family")])
+settings <- c("class.min"        = "Class balanced, minimum rule",
+              "class_gender.min" = "Class + gender balanced, minimum rule",
+              "class.1se"        = "Class balanced, one standard error rule",
+              "class_gender.1se" = "Class + gender balanced, one standard error rule")
+kept_families$setting <- factor(paste(kept_families$weighting, kept_families$rule, sep = "."),
+                                levels = names(settings), labels = settings)
+fold_counts <- as.data.frame.matrix(table(kept_families$family, kept_families$setting))
+
+cbind(Family = rownames(fold_counts), Features = as.integer(family_sizes), fold_counts) |>
+  flextable() |>
+  autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+Baseline, MFCC and TQWT are kept in all five outer folds under the minimum rule with both weightings, and Intensity in four or five. Wavelet is kept in one or two folds and Formant in at most two. Vocal Fold and Bandwidth are kept in four or five folds under the minimum rule and in one or two under the one standard error rule.
+
+The Wavelet family contains the 80 features that are strongly related to gender. It is left out in most folds under both weightings, so this model does not rely on those features. The table counts folds only; a family that is kept can still have small coefficients.
+:::
+
+### Tuning curves
+Training and inner cross-validation balanced error along the penalty grid, one panel per weighting and outer fold.
+
+```{r}
+#| label: fig-group-lasso-tuning
+#| fig-cap: "Group lasso: training and inner cross-validation balanced error by penalty, repeat 1."
+#| fig-width: 10
+#| fig-height: 7
+
+plot_tuning(group_lasso$curves)
+```
+
+::: {.callout-note title="Interpretation"}
+The inner cross-validation error is nearly flat over most of the penalty grid, between about 0.20 and 0.30, and the bands of one standard error are wider than the dips in the curves. The position of the minimum is therefore uncertain. Training error falls to zero at light penalties while the inner error does not improve, which is overfitting. The curves move in steps because a whole family enters or leaves at once. In two panels with class + gender weights (outer folds 1 and 5) the one standard error rule selects a much heavier penalty than the minimum rule.
+:::
+
+### Results on the outer folds
+Outer-fold results for the group lasso.
+
+```{r}
+#| label: tbl-group-lasso-results
+#| tbl-cap: "Group lasso on repeat 1: mean (standard error) of each metric over the five outer validation folds."
+
+group_lasso_folds <- fold_metrics(group_lasso$predictions)
+flextable(metrics_table(group_lasso_folds)) |> autofit()
+```
+
+### Confusion counts
+Pooled confusion counts over the five outer folds.
+
+```{r}
+#| label: tbl-group-lasso-confusion
+#| tbl-cap: "Group lasso on repeat 1: confusion counts pooled over the five outer validation folds (42 controls, 123 PD participants)."
+
+flextable(confusion_table(group_lasso$predictions)) |> autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+Under the minimum rule the group lasso has a balanced error of 0.205 with class weights and 0.225 with class + gender weights, with a ROC AUC of 0.86 in both cases. It classifies 31 or 32 of 42 controls and 100 to 102 of 123 PD participants correctly. These values lie between those of the adaptive lasso and ridge.
+
+The one standard error rule gives higher error: 0.274 with class weights and 0.301 with class + gender weights. In the second case 53 of 123 PD participants are classified as controls.
+
+The differences from the earlier models under the minimum rule are about the size of one standard error. On one repeat they do not show that one model is better than another.
+:::
+
+## Adaptive group lasso
+
+The adaptive group lasso gives each family its own penalty, equal to one over the size of the family's ridge starting coefficients raised to a power. A family with large starting coefficients is penalized less. As for the adaptive lasso, the ridge start and its penalty are chosen again inside every fit, and the power (0.5, 1 or 2) and the penalty are tuned together. The nested cross-validation function of the adaptive lasso is reused.
+
+```{r}
+#| label: adaptive-group-lasso-engine
+
+# Purpose: fit a group lasso path on features multiplied by `scale_by` and predict new_rows.
+# Coefficients are returned on the standardized scale.
+adaptive_group_path <- function(fit_rows, new_rows, weighting, scale_by, lambda = NULL) {
+  x_fit <- sweep(standardize_with(X[fit_rows, ], X[fit_rows, ]), 2, scale_by, "*")
+  x_new <- sweep(standardize_with(X[new_rows, ], X[fit_rows, ]), 2, scale_by, "*")
+  fit <- grpnet(x_fit, factor(y[fit_rows]), group = family, family = "binomial",
+                weights = fit_weights(y[fit_rows], gender[fit_rows], weighting),
+                lambda = lambda, nlambda = 101, lambda.min.ratio = 0.01,
+                standardized = FALSE, orthogonalized = FALSE)
+  keep <- if (is.null(lambda)) -1 else seq_along(fit$lambda)
+  prob <- predict(fit, newx = x_new, type = "response")
+  stopifnot(nrow(prob) == length(new_rows), ncol(prob) == length(fit$lambda))
+  beta <- as.matrix(fit$beta)[, keep, drop = FALSE] * scale_by
+  rownames(beta) <- colnames(X)
+  list(lambda = fit$lambda[keep],
+       prob = participant_mean(prob[, keep, drop = FALSE], ids[new_rows]),
+       beta = beta)
+}
+
+# Purpose: one adaptive group fit: ridge start on the fitting rows, then one path per power.
+# The size of a family is the norm of its starting coefficients, divided by the average
+# over families so that only relative size matters. Multiplying the features of family k
+# by sqrt(family size) * size^power cancels grpnet's built-in sqrt(family size) penalty
+# and leaves the penalty lambda / size^power on that family.
+adaptive_group_fit <- function(fit_rows, plan, new_rows, weighting, lambdas = NULL) {
+  start <- ridge_start(fit_rows, plan, weighting)
+  size <- as.numeric(sqrt(tapply(start^2, family, sum)))
+  size <- size / mean(size)
+  lapply(seq_along(gammas), function(g) {
+    scale_by <- (sqrt(family_sizes) * size^gammas[g])[as.integer(family)]
+    adaptive_group_path(fit_rows, new_rows, weighting, scale_by, lambda = lambdas[[g]])
+  })
+}
+```
+
+### Run
+The adaptive group lasso is run on repeat 1 under both weightings, or the saved run is loaded. The table lists, for each outer fold, the chosen power, the number of families and features kept under each rule, and whether the minimum-rule penalty sits at the light edge of the grid.
+
+```{r}
+#| label: tbl-adaptive-group-lasso-run
+#| tbl-cap: "Adaptive group lasso on repeat 1: chosen power and number of families and features kept in each outer fold."
+
+# Load the saved run, or fit both weightings, time them and save.
+adaptive_group_file <- file.path(results_dir, "adaptive_group_lasso_r1.rds")
+if (file.exists(adaptive_group_file)) {
+  adaptive_group_lasso <- readRDS(adaptive_group_file)
+} else {
+  started <- Sys.time()
+  runs <- lapply(c("class", "class_gender"), function(w)
+    run_adaptive(r = 1, weighting = w, fit_fun = adaptive_group_fit))
+  adaptive_group_lasso <- list(
+    curves = do.call(rbind, lapply(runs, `[[`, "curves")),
+    predictions = do.call(rbind, lapply(runs, `[[`, "predictions")),
+    selected = do.call(rbind, lapply(runs, `[[`, "selected")))
+  adaptive_group_lasso$minutes <- as.numeric(difftime(Sys.time(), started, units = "mins"))
+  saveRDS(adaptive_group_lasso, adaptive_group_file)
+}
+
+# List the families kept in each chosen model, from its kept features.
+kept <- adaptive_group_lasso$selected
+kept$family <- family[match(kept$feature, colnames(X))]
+kept_families <- unique(kept[c("weighting", "outer_fold", "rule", "family")])
+family_counts <- aggregate(family ~ weighting + outer_fold + rule, kept_families, length)
+count_for <- function(rule, column) {
+  one <- family_counts[family_counts$rule == rule, c("weighting", "outer_fold", "family")]
+  names(one)[3] <- column
+  one
+}
+
+# Flag a minimum-rule penalty that is the lightest value tried for its power.
+curves <- adaptive_group_lasso$curves
+curves$lightest <- ave(curves$lambda, curves$weighting, curves$outer_fold, curves$gamma, FUN = min)
+at_min <- subset(curves, is_min)
+at_1se <- subset(curves, is_1se)
+
+# One row per weighting and outer fold.
+run_table <- merge(
+  data.frame(at_min[c("weighting", "outer_fold", "gamma")],
+             features_min = at_min$n_features,
+             at_edge = ifelse(at_min$lambda == at_min$lightest, "Yes", "No")),
+  data.frame(at_1se[c("weighting", "outer_fold")], features_1se = at_1se$n_features),
+  by = c("weighting", "outer_fold"))
+run_table <- merge(run_table, count_for("min", "families_min"), all.x = TRUE)
+run_table <- merge(run_table, count_for("1se", "families_1se"), all.x = TRUE)
+run_table[is.na(run_table)] <- 0
+run_table <- run_table[order(run_table$weighting, run_table$outer_fold), ]
+run_table$weighting <- ifelse(run_table$weighting == "class",
+                              "Class balanced", "Class + gender balanced")
+run_table <- run_table[c("weighting", "outer_fold", "gamma", "families_min", "families_1se",
+                         "features_min", "features_1se", "at_edge")]
+
+flextable(run_table) |>
+  set_header_labels(weighting = "Weighting", outer_fold = "Outer fold", gamma = "Chosen power",
+                    families_min = "Families kept, minimum rule",
+                    families_1se = "Families kept, one standard error rule",
+                    features_min = "Features kept, minimum rule",
+                    features_1se = "Features kept, one standard error rule",
+                    at_edge = "Minimum-rule penalty at grid edge") |>
+  autofit()
+```
+
+The run took `r round(adaptive_group_lasso$minutes, 1)` minutes.
+
+::: {.callout-note title="Interpretation"}
+The chosen models keep one to three of the eight families. The TQWT family is in every model, and the 397, 481 and 663 features in the table are TQWT alone, TQWT with MFCC, and TQWT with MFCC and Wavelet. The power 0.5 is chosen in eight of the ten cases, and no chosen penalty lies at the edge of the grid.
+:::
+
+### Families kept
+The table counts in how many of the five outer folds each family is kept, for each weighting and rule.
+
+```{r}
+#| label: tbl-adaptive-group-lasso-families
+#| tbl-cap: "Adaptive group lasso on repeat 1: number of outer folds, out of five, in which each family is kept."
+
+# Purpose: count the outer folds in which each family is in the chosen model.
+kept_families$setting <- factor(paste(kept_families$weighting, kept_families$rule, sep = "."),
+                                levels = names(settings), labels = settings)
+fold_counts <- as.data.frame.matrix(table(kept_families$family, kept_families$setting))
+
+cbind(Family = rownames(fold_counts), Features = as.integer(family_sizes), fold_counts) |>
+  flextable() |>
+  autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+Only the three largest families are ever kept. TQWT is kept in every fold and setting, MFCC in three to five folds under the minimum rule, and Wavelet in all five folds with class + gender weights under the minimum rule. The five small families (Baseline, Intensity, Formant, Bandwidth and Vocal Fold) are never kept.
+
+This is the reverse of the group lasso, which kept Baseline in every fold and left Wavelet out in most. The difference comes from how the penalties are set, not from new information about the families.
+:::
+
+### Tuning curves
+The error curves are drawn for the power chosen in each outer fold, in the same layout as the earlier tuning plots.
+
+```{r}
+#| label: fig-adaptive-group-lasso-tuning
+#| fig-cap: "Adaptive group lasso tuning curves on repeat 1, shown for the power chosen in each outer fold."
+#| fig-width: 10
+#| fig-height: 6
+
+plot_tuning(subset(adaptive_group_lasso$curves, gamma_chosen))
+```
+
+::: {.callout-note title="Interpretation"}
+The inner cross-validation error is nearly flat, between about 0.22 and 0.35, and higher than for the group lasso in most panels. Training error falls to zero at light penalties while the inner error does not improve. In several panels the one standard error rule selects the heaviest penalties, where only the TQWT family remains. The penalty scale differs between panels because the chosen power differs.
+:::
+
+### Results on the outer folds
+The metrics are computed in each outer validation fold and reported as mean and standard error over the five folds.
+
+```{r}
+#| label: tbl-adaptive-group-lasso-results
+#| tbl-cap: "Adaptive group lasso on repeat 1: mean (standard error) of each metric over the five outer validation folds."
+
+adaptive_group_lasso_folds <- fold_metrics(adaptive_group_lasso$predictions)
+flextable(metrics_table(adaptive_group_lasso_folds)) |> autofit()
+```
+
+### Confusion counts
+The predictions of the five outer validation folds are pooled and counted.
+
+```{r}
+#| label: tbl-adaptive-group-lasso-confusion
+#| tbl-cap: "Adaptive group lasso on repeat 1: confusion counts pooled over the five outer validation folds (42 controls, 123 PD participants)."
+
+flextable(confusion_table(adaptive_group_lasso$predictions)) |> autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+The adaptive group lasso has a balanced error of 0.267 to 0.283 in all four settings, with ROC AUC between 0.79 and 0.84. This is higher than the 0.205 and 0.225 of the group lasso under the minimum rule, and the standard errors are larger (about 0.05). Between 11 and 16 of the 42 controls are classified as PD.
+
+The adaptive weights explain the result. The weight of a family depends on the size of its starting coefficients taken together, and a family with many features has a larger total than a family with few. The three largest families are therefore penalized least and the five small families are never kept, including Baseline, which the group lasso kept in every fold. The model is close to a ridge fit on the TQWT features.
+
+With standard errors of about 0.05 on one repeat, the difference from the other models is not established, but there is no sign that the adaptive weights help here.
+:::
+
+## Elastic net
+
+The elastic net mixes the lasso and ridge penalties. The mixing value alpha sets the share of the lasso penalty: 1 is the lasso and 0 is ridge. Three values are tried (0.25, 0.5 and 0.75), and alpha and the penalty are tuned together in the inner folds. On ties the larger alpha is taken, then the heavier penalty.
+
+```{r}
+#| label: elastic-net-engine
+
+# Mixing values tried, largest first so that ties go to the sparser model.
+alphas <- c(0.75, 0.5, 0.25)
+
+# Purpose: nested cross-validation of the elastic net for one repeat and one weighting.
+run_elastic <- function(r, weighting) {
+  fold_of_part <- part[[paste0("outer_r", r)]]
+
+  by_fold <- lapply(1:5, function(k) {
+    # Fitting participants of outer fold k and their saved inner folds.
+    plan <- folds$inner[folds$inner$repeat_id == r & folds$inner$outer_fold == k,
+                        c("id", "inner_fold")]
+    stopifnot(setequal(plan$id, part$id[fold_of_part != k]))
+    train_rows <- which(ids %in% plan$id)
+
+    # One path per alpha on all fitting participants, scoring every participant.
+    full <- lapply(alphas, function(a)
+      fit_and_score(train_rows, seq_along(ids), weighting, alpha = a))
+    in_train <- rownames(full[[1]]$prob) %in% plan$id
+
+    # Inner cross-validation for every alpha, on the penalty grid of its full fit.
+    curves <- do.call(rbind, lapply(seq_along(alphas), function(a) {
+      fold_errors <- sapply(1:5, function(j) {
+        held <- train_rows[ids[train_rows] %in% plan$id[plan$inner_fold == j]]
+        balanced_error_by_column(
+          fit_and_score(setdiff(train_rows, held), held, weighting, alpha = alphas[a],
+                        lambda = full[[a]]$lambda)$prob)
+      })
+      data.frame(repeat_id = r, weighting = weighting, outer_fold = k, alpha = alphas[a],
+                 lambda = full[[a]]$lambda,
+                 n_features = colSums(full[[a]]$beta != 0),
+                 train_error = balanced_error_by_column(full[[a]]$prob[in_train, , drop = FALSE]),
+                 cv_error = rowMeans(fold_errors),
+                 cv_se = apply(fold_errors, 1, sd) / sqrt(5))
+    }))
+
+    # Minimum rule: lowest inner error over all alphas and penalties.
+    # One standard error rule: same alpha, heaviest penalty within one standard error.
+    best <- which(curves$cv_error <= min(curves$cv_error) + 1e-12)[1]
+    same_alpha <- curves$alpha == curves$alpha[best]
+    one_se <- which(same_alpha & curves$cv_error <= curves$cv_error[best] + curves$cv_se[best])[1]
+    curves$alpha_chosen <- same_alpha
+    curves$is_min <- seq_len(nrow(curves)) == best
+    curves$is_1se <- seq_len(nrow(curves)) == one_se
+
+    # Locate the chosen fit and its two penalty positions.
+    chosen <- full[[match(curves$alpha[best], alphas)]]
+    i_min <- best - which(same_alpha)[1] + 1
+    i_1se <- one_se - which(same_alpha)[1] + 1
+
+    # Predictions for the held-out participants of outer fold k.
+    held_out <- part[fold_of_part == k, c("id", "class", "gender")]
+    predictions <- data.frame(repeat_id = r, weighting = weighting, outer_fold = k, held_out,
+                              prob_min = chosen$prob[as.character(held_out$id), i_min],
+                              prob_1se = chosen$prob[as.character(held_out$id), i_1se])
+
+    # Features kept under each rule.
+    kept <- function(rule, i) {
+      feature <- rownames(chosen$beta)[chosen$beta[, i] != 0]
+      if (length(feature) == 0) return(NULL)
+      data.frame(repeat_id = r, weighting = weighting, outer_fold = k, rule = rule, feature = feature)
+    }
+
+    list(curves = curves, predictions = predictions,
+         selected = rbind(kept("min", i_min), kept("1se", i_1se)))
+  })
+
+  list(curves = do.call(rbind, lapply(by_fold, `[[`, "curves")),
+       predictions = do.call(rbind, lapply(by_fold, `[[`, "predictions")),
+       selected = do.call(rbind, lapply(by_fold, `[[`, "selected")))
+}
+```
+
+### Run
+The elastic net is run on repeat 1 under both weightings, or the saved run is loaded. The table lists, for each outer fold, the chosen alpha, the number of features kept under each rule, and whether the minimum-rule penalty sits at the light edge of the grid.
+
+```{r}
+#| label: tbl-elastic-net-run
+#| tbl-cap: "Elastic net on repeat 1: chosen alpha and number of features kept in each outer fold."
+
+# Load the saved run, or fit both weightings, time them and save.
+elastic_file <- file.path(results_dir, "elastic_net_r1.rds")
+if (file.exists(elastic_file)) {
+  elastic_net <- readRDS(elastic_file)
+} else {
+  started <- Sys.time()
+  runs <- lapply(c("class", "class_gender"), function(w) run_elastic(r = 1, weighting = w))
+  elastic_net <- list(
+    curves = do.call(rbind, lapply(runs, `[[`, "curves")),
+    predictions = do.call(rbind, lapply(runs, `[[`, "predictions")),
+    selected = do.call(rbind, lapply(runs, `[[`, "selected")))
+  elastic_net$minutes <- as.numeric(difftime(Sys.time(), started, units = "mins"))
+  saveRDS(elastic_net, elastic_file)
+}
+
+# Flag a minimum-rule penalty that is the lightest value tried for its alpha.
+curves <- elastic_net$curves
+curves$lightest <- ave(curves$lambda, curves$weighting, curves$outer_fold, curves$alpha, FUN = min)
+at_min <- subset(curves, is_min)
+at_1se <- subset(curves, is_1se)
+
+# One row per weighting and outer fold.
+run_table <- merge(
+  data.frame(at_min[c("weighting", "outer_fold", "alpha")],
+             features_min = at_min$n_features,
+             at_edge = ifelse(at_min$lambda == at_min$lightest, "Yes", "No")),
+  data.frame(at_1se[c("weighting", "outer_fold")], features_1se = at_1se$n_features),
+  by = c("weighting", "outer_fold"))
+run_table$weighting <- ifelse(run_table$weighting == "class",
+                              "Class balanced", "Class + gender balanced")
+run_table <- run_table[c("weighting", "outer_fold", "alpha", "features_min", "features_1se", "at_edge")]
+
+flextable(run_table) |>
+  set_header_labels(weighting = "Weighting", outer_fold = "Outer fold", alpha = "Chosen alpha",
+                    features_min = "Features kept, minimum rule",
+                    features_1se = "Features kept, one standard error rule",
+                    at_edge = "Minimum-rule penalty at grid edge") |>
+  autofit()
+```
+
+The run took `r round(elastic_net$minutes, 1)` minutes.
+
+::: {.callout-note title="Interpretation"}
+No alpha is clearly preferred: 0.75 is chosen in four cases, 0.5 in two and 0.25 in four. The inner error is therefore about the same for all three values. Under the minimum rule the elastic net keeps 30 to 127 features, somewhat more than the lasso, as expected when part of the penalty is the ridge penalty. Under the one standard error rule it keeps 5 to 61. No chosen penalty lies at the edge of the grid.
+:::
+
+### Tuning curves
+The error curves are drawn for the alpha chosen in each outer fold, in the same layout as the earlier tuning plots.
+
+```{r}
+#| label: fig-elastic-net-tuning
+#| fig-cap: "Elastic net tuning curves on repeat 1, shown for the alpha chosen in each outer fold."
+#| fig-width: 10
+#| fig-height: 6
+
+plot_tuning(subset(elastic_net$curves, alpha_chosen))
+```
+
+::: {.callout-note title="Interpretation"}
+The curves have the same shape as for the lasso. The inner cross-validation error rises sharply at the heaviest penalties and is nearly flat elsewhere, between about 0.20 and 0.30, with bands of one standard error wider than the dips. Training error falls to zero at light penalties while the inner error does not improve. The penalty scale differs between panels because the chosen alpha differs.
+:::
+
+### Results on the outer folds
+The metrics are computed in each outer validation fold and reported as mean and standard error over the five folds.
+
+```{r}
+#| label: tbl-elastic-net-results
+#| tbl-cap: "Elastic net on repeat 1: mean (standard error) of each metric over the five outer validation folds."
+
+elastic_net_folds <- fold_metrics(elastic_net$predictions)
+flextable(metrics_table(elastic_net_folds)) |> autofit()
+```
+
+### Confusion counts
+The predictions of the five outer validation folds are pooled and counted.
+
+```{r}
+#| label: tbl-elastic-net-confusion
+#| tbl-cap: "Elastic net on repeat 1: confusion counts pooled over the five outer validation folds (42 controls, 123 PD participants)."
+
+flextable(confusion_table(elastic_net$predictions)) |> autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+Under the minimum rule the elastic net has a balanced error of 0.219 with class weights and 0.214 with class + gender weights, with a ROC AUC of 0.86. It classifies 31 or 32 of 42 controls and 100 to 102 of 123 PD participants correctly. The result is nearly the same under both weightings and has small standard errors (about 0.012).
+
+The one standard error rule gives higher error, 0.257 and 0.278, mainly because more PD participants are classified as controls (30 and 36 of 123).
+
+The elastic net lies between ridge and the lasso-type models, as its penalty does. The differences from the lasso, the adaptive lasso and the group lasso are about one standard error and do not show that one model is better.
+:::
+
+## Adaptive elastic net, ridge start
+
+The adaptive elastic net combines the two ideas above: an elastic net penalty with a weight for every feature. The weights come from the same ridge starting fit as in the adaptive lasso, chosen again inside every fit. Each feature is multiplied by its starting weight before an elastic net is fitted, so the weight acts on the lasso part of the penalty and, squared, on the ridge part. Alpha (0.25, 0.5 or 0.75), the power (0.5, 1 or 2) and the penalty are tuned together in the inner folds. On ties the larger alpha is taken, then the heavier penalty.
+
+```{r}
+#| label: adaptive-elastic-net-engine
+
+# Purpose: nested cross-validation of the adaptive elastic net for one repeat and one weighting.
+# One adaptive run is made per alpha. In each outer fold the alpha with the lowest inner
+# error is kept, which is the same as tuning alpha, power and penalty together.
+# start_fun gives the starting coefficients; the default is the ridge start.
+run_adaptive_elastic <- function(r, weighting, start_fun = ridge_start) {
+  runs <- lapply(alphas, function(a)
+    run_adaptive(r, weighting,
+                 fit_fun = function(...) adaptive_fit(..., alpha = a, start_fun = start_fun)))
+
+  # Lowest inner error of every alpha (columns) in every outer fold (rows).
+  inner_min <- sapply(runs, function(run)
+    tapply(run$curves$cv_error, run$curves$outer_fold, min))
+  stopifnot(nrow(inner_min) == 5, ncol(inner_min) == length(alphas))
+
+  # Position of the chosen alpha in each outer fold; ties go to the larger alpha.
+  best <- apply(inner_min, 1, function(e) which(e <= min(e) + 1e-12)[1])
+
+  # Keep, for each outer fold, the piece of the run made with the chosen alpha.
+  pick <- function(piece) do.call(rbind, lapply(1:5, function(k) {
+    kept <- runs[[best[k]]][[piece]]
+    kept <- kept[kept$outer_fold == k, ]
+    kept$alpha <- rep(alphas[best[k]], nrow(kept))
+    kept
+  }))
+
+  list(curves = pick("curves"), predictions = pick("predictions"), selected = pick("selected"))
+}
+```
+
+### Run
+The adaptive elastic net with a ridge start is run on repeat 1 under both weightings, or the saved run is loaded. The table lists, for each outer fold, the chosen alpha and power, the number of features kept under each rule, and whether the minimum-rule penalty sits at the light edge of the grid.
+
+```{r}
+#| label: tbl-adaptive-elastic-net-ridge-run
+#| tbl-cap: "Adaptive elastic net with a ridge start on repeat 1: chosen alpha, chosen power and number of features kept in each outer fold."
+
+# Load the saved run, or fit both weightings, time them and save.
+aenet_ridge_file <- file.path(results_dir, "adaptive_elastic_net_ridge_r1.rds")
+if (file.exists(aenet_ridge_file)) {
+  aenet_ridge <- readRDS(aenet_ridge_file)
+} else {
+  started <- Sys.time()
+  runs <- lapply(c("class", "class_gender"), function(w) run_adaptive_elastic(r = 1, weighting = w))
+  aenet_ridge <- list(
+    curves = do.call(rbind, lapply(runs, `[[`, "curves")),
+    predictions = do.call(rbind, lapply(runs, `[[`, "predictions")),
+    selected = do.call(rbind, lapply(runs, `[[`, "selected")))
+  aenet_ridge$minutes <- as.numeric(difftime(Sys.time(), started, units = "mins"))
+  saveRDS(aenet_ridge, aenet_ridge_file)
+}
+
+# Flag a minimum-rule penalty that is the lightest value tried for its power.
+curves <- aenet_ridge$curves
+curves$lightest <- ave(curves$lambda, curves$weighting, curves$outer_fold, curves$gamma, FUN = min)
+at_min <- subset(curves, is_min)
+at_1se <- subset(curves, is_1se)
+
+# One row per weighting and outer fold.
+run_table <- merge(
+  data.frame(at_min[c("weighting", "outer_fold", "alpha", "gamma")],
+             features_min = at_min$n_features,
+             at_edge = ifelse(at_min$lambda == at_min$lightest, "Yes", "No")),
+  data.frame(at_1se[c("weighting", "outer_fold")], features_1se = at_1se$n_features),
+  by = c("weighting", "outer_fold"))
+run_table$weighting <- ifelse(run_table$weighting == "class",
+                              "Class balanced", "Class + gender balanced")
+run_table <- run_table[c("weighting", "outer_fold", "alpha", "gamma",
+                         "features_min", "features_1se", "at_edge")]
+
+flextable(run_table) |>
+  set_header_labels(weighting = "Weighting", outer_fold = "Outer fold",
+                    alpha = "Chosen alpha", gamma = "Chosen power",
+                    features_min = "Features kept, minimum rule",
+                    features_1se = "Features kept, one standard error rule",
+                    at_edge = "Minimum-rule penalty at grid edge") |>
+  autofit()
+```
+
+The run took `r round(aenet_ridge$minutes, 1)` minutes.
+
+::: {.callout-note title="Interpretation"}
+The run takes 2.4 minutes, the longest so far, because nine paths are fitted in every fit instead of three. No chosen penalty lies at the edge of the grid.
+
+Alpha 0.75 is chosen in six of ten cases, 0.5 in two and 0.25 in two. The power is 0.5 in five cases, 2 in four and 1 in one. The larger alpha is chosen more often than for the elastic net, but neither setting is chosen consistently, so the inner error is similar across the grid.
+
+Under the minimum rule 10 to 74 features are kept, and 4 to 36 under the one standard error rule. This is fewer than the elastic net (30 to 127) and close to the adaptive lasso (10 to 68). The number of features still varies widely between folds.
+:::
+
+### Tuning curves
+The error curves are drawn for the alpha and power chosen in each outer fold, in the same layout as the earlier tuning plots.
+
+```{r}
+#| label: fig-adaptive-elastic-net-ridge-tuning
+#| fig-cap: "Tuning curves of the adaptive elastic net with a ridge start on repeat 1, shown for the alpha and power chosen in each outer fold."
+#| fig-width: 10
+#| fig-height: 6
+
+# Keep the curve of the chosen power in each outer fold and draw it.
+plot_tuning(subset(aenet_ridge$curves, gamma_chosen))
+```
+
+::: {.callout-note title="Interpretation"}
+The curves have the same shape as for the other lasso-type models. The inner cross-validation error rises at the heaviest penalties and is nearly flat elsewhere, between about 0.20 and 0.30, and the bands of one standard error are wider than the dips in the curve. The position of the minimum is therefore uncertain.
+
+The error on the fitting participants falls steadily as the penalty becomes lighter, reaching zero in several panels, while the inner error does not improve. The penalty scale differs between panels because the chosen alpha and power differ.
+:::
+
+### Results on the outer folds
+The metrics are computed in each outer validation fold and reported as mean and standard error over the five folds.
+
+```{r}
+#| label: tbl-adaptive-elastic-net-ridge-results
+#| tbl-cap: "Adaptive elastic net with a ridge start on repeat 1: mean (standard error) of each metric over the five outer validation folds."
+
+# Compute the metrics per outer fold, then summarise them per weighting and rule.
+aenet_ridge_folds <- fold_metrics(aenet_ridge$predictions)
+flextable(metrics_table(aenet_ridge_folds)) |> autofit()
+```
+
+### Confusion counts
+The predictions of the five outer validation folds are pooled and counted.
+
+```{r}
+#| label: tbl-adaptive-elastic-net-ridge-confusion
+#| tbl-cap: "Adaptive elastic net with a ridge start on repeat 1: confusion counts pooled over the five outer validation folds (42 controls, 123 PD participants)."
+
+# Count the pooled outer-fold predictions by true and predicted class.
+flextable(confusion_table(aenet_ridge$predictions)) |> autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+Under the minimum rule the adaptive elastic net with a ridge start has a balanced error of 0.223 with class weights and 0.206 with class + gender weights, with a ROC AUC of 0.85. It classifies 32 or 33 of 42 controls and 98 or 99 of 123 PD participants correctly.
+
+Under the one standard error rule the error is 0.240 with class weights and 0.305 with class + gender weights. In the second case 15 of 42 controls are classified as PD, the same pattern as for the lasso, the adaptive lasso and the group lasso.
+
+The results are close to those of the adaptive lasso and the elastic net, and the differences are within about one standard error. Adding the ridge part to the adaptive lasso, or the feature weights to the elastic net, does not change the performance by a measurable amount on this repeat.
+:::
+
+## Adaptive elastic net, elastic net start
+
+This model differs from the previous one only in the starting fit. The feature weights come from an elastic net instead of ridge. The starting elastic net is tuned again inside every fit, over the same three alpha values and its own penalty grid, by the minimum rule. A feature whose starting coefficient is zero is left out of the second fit, so the second fit selects among the features kept by the first. Alpha, the power and the penalty of the second fit are tuned together as before.
+
+```{r}
+#| label: adaptive-elastic-net-enet-engine
+
+# Purpose: starting coefficients from an elastic net. For every alpha a path is fitted on
+# the fitting rows and its penalty is chosen by cross-validation over the folds in `plan`
+# (minimum rule). The coefficients of the alpha with the lowest error are returned;
+# ties go to the larger alpha.
+enet_start <- function(fit_rows, plan, weighting) {
+  best <- list(error = Inf)
+  for (a in alphas) {
+    full <- fit_and_score(fit_rows, fit_rows, weighting, alpha = a)
+    cv <- sapply(sort(unique(plan$fold)), function(f) {
+      held <- fit_rows[ids[fit_rows] %in% plan$id[plan$fold == f]]
+      balanced_error_by_column(
+        fit_and_score(setdiff(fit_rows, held), held, weighting, alpha = a,
+                      lambda = full$lambda)$prob)
+    })
+    cv_error <- rowMeans(cv)
+    i <- which(cv_error <= min(cv_error) + 1e-12)[1]
+    if (cv_error[i] < best$error - 1e-12) best <- list(error = cv_error[i], beta = full$beta[, i])
+  }
+  # At least one feature must be kept, otherwise no weights can be formed.
+  stopifnot(any(best$beta != 0))
+  best$beta
+}
+```
+
+### Run
+The adaptive elastic net with an elastic net start is run on repeat 1 under both weightings, or the saved run is loaded. The table lists, for each outer fold, the chosen alpha and power, the number of features kept under each rule, and whether the minimum-rule penalty sits at the light edge of the grid.
+
+```{r}
+#| label: tbl-adaptive-elastic-net-enet-run
+#| tbl-cap: "Adaptive elastic net with an elastic net start on repeat 1: chosen alpha, chosen power and number of features kept in each outer fold."
+
+# Load the saved run, or fit both weightings, time them and save.
+aenet_enet_file <- file.path(results_dir, "adaptive_elastic_net_enet_r1.rds")
+if (file.exists(aenet_enet_file)) {
+  aenet_enet <- readRDS(aenet_enet_file)
+} else {
+  started <- Sys.time()
+  runs <- lapply(c("class", "class_gender"), function(w) run_adaptive_elastic(r = 1, weighting = w, start_fun = enet_start))
+  aenet_enet <- list(
+    curves = do.call(rbind, lapply(runs, `[[`, "curves")),
+    predictions = do.call(rbind, lapply(runs, `[[`, "predictions")),
+    selected = do.call(rbind, lapply(runs, `[[`, "selected")))
+  aenet_enet$minutes <- as.numeric(difftime(Sys.time(), started, units = "mins"))
+  saveRDS(aenet_enet, aenet_enet_file)
+}
+
+# Flag a minimum-rule penalty that is the lightest value tried for its power.
+curves <- aenet_enet$curves
+curves$lightest <- ave(curves$lambda, curves$weighting, curves$outer_fold, curves$gamma, FUN = min)
+at_min <- subset(curves, is_min)
+at_1se <- subset(curves, is_1se)
+
+# One row per weighting and outer fold.
+run_table <- merge(
+  data.frame(at_min[c("weighting", "outer_fold", "alpha", "gamma")],
+             features_min = at_min$n_features,
+             at_edge = ifelse(at_min$lambda == at_min$lightest, "Yes", "No")),
+  data.frame(at_1se[c("weighting", "outer_fold")], features_1se = at_1se$n_features),
+  by = c("weighting", "outer_fold"))
+run_table$weighting <- ifelse(run_table$weighting == "class",
+                              "Class balanced", "Class + gender balanced")
+run_table <- run_table[c("weighting", "outer_fold", "alpha", "gamma",
+                         "features_min", "features_1se", "at_edge")]
+
+flextable(run_table) |>
+  set_header_labels(weighting = "Weighting", outer_fold = "Outer fold",
+                    alpha = "Chosen alpha", gamma = "Chosen power",
+                    features_min = "Features kept, minimum rule",
+                    features_1se = "Features kept, one standard error rule",
+                    at_edge = "Minimum-rule penalty at grid edge") |>
+  autofit()
+```
+
+The run took `r round(aenet_enet$minutes, 1)` minutes.
+
+::: {.callout-note title="Interpretation"}
+The run takes 2.4 minutes, the same as with the ridge start.
+
+This is the sparsest model so far. Under the minimum rule 4 to 40 features are kept, and 2 to 33 under the one standard error rule. This is expected, because the second fit can only keep features that the starting elastic net kept. The count still differs widely between folds: four of the ten fits keep 8 features or fewer, and three keep more than 30.
+
+Alpha 0.75 is chosen in six of ten cases and the power 0.5 in seven. As for the other models, no setting is chosen in every fold.
+:::
+
+### Tuning curves
+The error curves are drawn for the alpha and power chosen in each outer fold, in the same layout as the earlier tuning plots.
+
+```{r}
+#| label: fig-adaptive-elastic-net-enet-tuning
+#| fig-cap: "Tuning curves of the adaptive elastic net with an elastic net start on repeat 1, shown for the alpha and power chosen in each outer fold."
+#| fig-width: 10
+#| fig-height: 6
+
+# Keep the curve of the chosen power in each outer fold and draw it.
+plot_tuning(subset(aenet_enet$curves, gamma_chosen))
+```
+
+::: {.callout-note title="Interpretation"}
+The inner cross-validation error rises at the heaviest penalties and is nearly flat elsewhere, between about 0.20 and 0.30, with bands of one standard error wider than the dips. The position of the minimum is therefore uncertain, as for the other models.
+
+Unlike the earlier models, the error on the fitting participants does not fall to zero in most panels. The second fit has only the features kept by the starting fit to work with, so it cannot fit the fitting participants perfectly.
+
+In two panels the minimum-rule penalty lies close to the light end of the grid. The curve is flat there, so a longer grid is not expected to change the error.
+:::
+
+### Results on the outer folds
+The metrics are computed in each outer validation fold and reported as mean and standard error over the five folds.
+
+```{r}
+#| label: tbl-adaptive-elastic-net-enet-results
+#| tbl-cap: "Adaptive elastic net with an elastic net start on repeat 1: mean (standard error) of each metric over the five outer validation folds."
+
+# Compute the metrics per outer fold, then summarise them per weighting and rule.
+aenet_enet_folds <- fold_metrics(aenet_enet$predictions)
+flextable(metrics_table(aenet_enet_folds)) |> autofit()
+```
+
+### Confusion counts
+The predictions of the five outer validation folds are pooled and counted.
+
+```{r}
+#| label: tbl-adaptive-elastic-net-enet-confusion
+#| tbl-cap: "Adaptive elastic net with an elastic net start on repeat 1: confusion counts pooled over the five outer validation folds (42 controls, 123 PD participants)."
+
+# Count the pooled outer-fold predictions by true and predicted class.
+flextable(confusion_table(aenet_enet$predictions)) |> autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+Under the minimum rule the adaptive elastic net with an elastic net start has a balanced error of 0.224 with class weights and 0.216 with class + gender weights, with a ROC AUC of 0.85. It classifies 31 of 42 controls and 100 to 102 of 123 PD participants correctly.
+
+Under the one standard error rule the error is 0.277 with class weights and 0.257 with class + gender weights. This model does not show the error of about 0.30 that the lasso, the adaptive lasso, the group lasso and the ridge-start version have under class + gender weights with this rule.
+
+The performance is nearly the same as with the ridge start (0.223 and 0.206) and as the elastic net (0.219 and 0.214), with differences within one standard error. The model reaches this with far fewer features, which is its main difference from the others.
+:::
+
+## Linear support vector machine
+
+The linear support vector machine uses all features and has one tuning value, the cost. A smaller cost means heavier regularization. Eleven cost values are tried, and the inner folds choose among them with the same two rules as before.
+
+Each recording receives a decision score, positive for PD. A participant is classified as PD when the average score of the three recordings is above zero.
+
+```{r}
+#| label: svm-engine
+#| message: false
+
+library(WeightSVM)
+
+# Cost values tried, smallest first so that ties go to the heavier regularization.
+# The range was set from the inner folds: at costs of 0.01 and above the fitting
+# participants are classified without error and the inner error no longer changes.
+costs <- 10^seq(-7, -2, by = 0.5)
+
+# Purpose: fit one linear SVM per cost on the fitting rows and return, for the participants
+# of the new rows, the average decision score, one column per cost.
+# Standardization and weights are learned from the fitting rows only.
+# The average score is mapped to 0-1 with the logistic function so that the shared metric
+# functions apply: above 0.5 means a score above zero. It is not a calibrated probability.
+svm_score <- function(fit_rows, new_rows, weighting) {
+  x_fit <- standardize_with(X[fit_rows, ], X[fit_rows, ])
+  x_new <- standardize_with(X[new_rows, ], X[fit_rows, ])
+  w <- fit_weights(y[fit_rows], gender[fit_rows], weighting)
+  score <- sapply(costs, function(cost) {
+    fit <- wsvm(x_fit, factor(y[fit_rows], levels = c(0, 1)), weight = w,
+                type = "C-classification", kernel = "linear", cost = cost, scale = FALSE)
+    label <- predict(fit, x_new, decision.values = TRUE)
+    value <- attr(label, "decision.values")
+    # Orient the score so that positive means PD, and check it against the predicted labels.
+    stopifnot(ncol(value) == 1, colnames(value) %in% c("1/0", "0/1"))
+    if (colnames(value) == "0/1") value <- -value
+    stopifnot(all((value[, 1] > 0) == (label == "1")))
+    value[, 1]
+  })
+  plogis(participant_mean(score, ids[new_rows]))
+}
+
+# Purpose: nested cross-validation of the linear SVM for one repeat and one weighting.
+run_svm <- function(r, weighting) {
+  fold_of_part <- part[[paste0("outer_r", r)]]
+
+  by_fold <- lapply(1:5, function(k) {
+    # Fitting participants of outer fold k and their saved inner folds.
+    plan <- folds$inner[folds$inner$repeat_id == r & folds$inner$outer_fold == k,
+                        c("id", "inner_fold")]
+    stopifnot(setequal(plan$id, part$id[fold_of_part != k]))
+    train_rows <- which(ids %in% plan$id)
+
+    # Fit on all fitting participants and score every participant.
+    full <- svm_score(train_rows, seq_along(ids), weighting)
+    in_train <- rownames(full) %in% plan$id
+
+    # Inner cross-validation: balanced error for each cost and inner fold.
+    fold_errors <- sapply(1:5, function(j) {
+      held <- train_rows[ids[train_rows] %in% plan$id[plan$inner_fold == j]]
+      balanced_error_by_column(svm_score(setdiff(train_rows, held), held, weighting))
+    })
+    cv_error <- rowMeans(fold_errors)
+    cv_se <- apply(fold_errors, 1, sd) / sqrt(5)
+
+    # Minimum rule: lowest inner error, smallest cost on ties.
+    # One standard error rule: smallest cost within one standard error of that minimum.
+    i_min <- which(cv_error <= min(cv_error) + 1e-12)[1]
+    i_1se <- which(cv_error <= cv_error[i_min] + cv_se[i_min])[1]
+
+    # Predictions for the held-out participants of outer fold k.
+    held_out <- part[fold_of_part == k, c("id", "class", "gender")]
+
+    list(
+      curves = data.frame(repeat_id = r, weighting = weighting, outer_fold = k,
+                          cost = costs, lambda = 1 / costs,
+                          train_error = balanced_error_by_column(full[in_train, , drop = FALSE]),
+                          cv_error = cv_error, cv_se = cv_se,
+                          is_min = seq_along(costs) == i_min,
+                          is_1se = seq_along(costs) == i_1se),
+      predictions = data.frame(repeat_id = r, weighting = weighting, outer_fold = k, held_out,
+                               prob_min = full[as.character(held_out$id), i_min],
+                               prob_1se = full[as.character(held_out$id), i_1se]))
+  })
+
+  list(curves = do.call(rbind, lapply(by_fold, `[[`, "curves")),
+       predictions = do.call(rbind, lapply(by_fold, `[[`, "predictions")))
+}
+```
+
+### Run
+The linear SVM is run on repeat 1 under both weightings, or the saved run is loaded. The table lists, for each outer fold, the cost chosen by each rule and whether the minimum-rule cost is the smallest or the largest value tried.
+
+```{r}
+#| label: tbl-svm-run
+#| tbl-cap: "Linear SVM on repeat 1: cost chosen by each rule in each outer fold."
+
+# Load the saved run if it used the current cost values.
+# Otherwise fit both weightings, time them and save.
+svm_file <- file.path(results_dir, "svm_linear_r1.rds")
+svm_linear <- if (file.exists(svm_file)) readRDS(svm_file) else NULL
+if (is.null(svm_linear) || !isTRUE(all.equal(sort(unique(svm_linear$curves$cost)), costs))) {
+  started <- Sys.time()
+  runs <- lapply(c("class", "class_gender"), function(w) run_svm(r = 1, weighting = w))
+  svm_linear <- list(
+    curves = do.call(rbind, lapply(runs, `[[`, "curves")),
+    predictions = do.call(rbind, lapply(runs, `[[`, "predictions")))
+  svm_linear$minutes <- as.numeric(difftime(Sys.time(), started, units = "mins"))
+  saveRDS(svm_linear, svm_file)
+}
+
+# One row per weighting and outer fold.
+at_min <- subset(svm_linear$curves, is_min)
+at_1se <- subset(svm_linear$curves, is_1se)
+run_table <- merge(
+  data.frame(at_min[c("weighting", "outer_fold")], cost_min = at_min$cost,
+             at_edge = ifelse(at_min$cost %in% range(costs), "Yes", "No")),
+  data.frame(at_1se[c("weighting", "outer_fold")], cost_1se = at_1se$cost),
+  by = c("weighting", "outer_fold"))
+run_table$weighting <- ifelse(run_table$weighting == "class",
+                              "Class balanced", "Class + gender balanced")
+run_table <- run_table[c("weighting", "outer_fold", "cost_min", "cost_1se", "at_edge")]
+
+flextable(run_table) |>
+  set_header_labels(weighting = "Weighting", outer_fold = "Outer fold",
+                    cost_min = "Cost, minimum rule",
+                    cost_1se = "Cost, one standard error rule",
+                    at_edge = "Minimum-rule cost at grid edge") |>
+  colformat_double(j = c("cost_min", "cost_1se"), digits = 7) |>
+  autofit()
+```
+
+The run took `r round(svm_linear$minutes, 1)` minutes.
+
+::: {.callout-note title="Interpretation"}
+The run takes 3.5 minutes, the longest of the nine models, because every cost value needs a separate fit.
+
+The chosen costs are very small. The minimum rule chooses 0.0001 in five of ten cases and stays between about 0.00003 and 0.001 in nine. The one standard error rule chooses about 0.00003 in six of ten cases. With 717 features, the model needs heavy regularization.
+
+In one case the minimum-rule cost is the largest value tried (0.01). At larger costs the fitting participants are classified without error and the model no longer changes, so a longer grid would not alter this choice.
+:::
+
+### Tuning curves
+The error curves are drawn in the same layout as the earlier tuning plots. The penalty on the horizontal axis is one over the cost, so heavier regularization is to the right, as for the other models.
+
+```{r}
+#| label: fig-svm-tuning
+#| fig-cap: "Linear SVM tuning curves on repeat 1. The penalty is one over the cost."
+#| fig-width: 10
+#| fig-height: 6
+
+plot_tuning(svm_linear$curves)
+```
+
+::: {.callout-note title="Interpretation"}
+The grid covers the whole useful range. At the heaviest penalties, on the right, the model assigns every participant to one class and the balanced error is 0.5. At the lightest penalties, on the left, the error on the fitting participants falls to zero while the inner error stays near 0.30.
+
+Between these ends the inner error is lowest, between about 0.19 and 0.30 depending on the fold. The curve is flat there and the bands of one standard error are wide, so the two rules often choose neighbouring cost values.
+:::
+
+### Results on the outer folds
+The metrics are computed in each outer validation fold and reported as mean and standard error over the five folds.
+
+```{r}
+#| label: tbl-svm-results
+#| tbl-cap: "Linear SVM on repeat 1: mean (standard error) of each metric over the five outer validation folds."
+
+# Compute the metrics per outer fold, then summarise them per weighting and rule.
+svm_folds <- fold_metrics(svm_linear$predictions)
+flextable(metrics_table(svm_folds)) |> autofit()
+```
+
+### Confusion counts
+The predictions of the five outer validation folds are pooled and counted.
+
+```{r}
+#| label: tbl-svm-confusion
+#| tbl-cap: "Linear SVM on repeat 1: confusion counts pooled over the five outer validation folds (42 controls, 123 PD participants)."
+
+# Count the pooled outer-fold predictions by true and predicted class.
+flextable(confusion_table(svm_linear$predictions)) |> autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+The linear SVM has a balanced error of about 0.25 under all four settings (0.250 to 0.262), with a ROC AUC of 0.83 to 0.84. This is close to ridge, which also keeps all features, and higher than the lasso-type models (0.19 to 0.22).
+
+The errors are divided differently from the other models. The SVM classifies most controls correctly, 33 to 38 of 42, but classifies 35 to 53 of 123 PD participants as controls. The other models make more errors on controls and fewer on PD participants.
+
+The ROC AUC is only slightly below that of the other models. The SVM therefore ranks participants almost as well, and most of its extra error comes from where the cut-off at zero falls for this model.
+:::
+
+## All models on three repeats
+
+The sections above examine each model on repeat 1. Here every model is also run on repeats 2 and 3, which divide the same participants into outer folds in two other ways. Averaging over the three repeats reduces the part of the error that depends on how the folds happen to fall. Each run is saved, so repeat 1 is loaded and not fitted again.
+
+```{r}
+#| label: repeats-run
+
+# One entry per model: the name of its saved files and the function that runs
+# one repeat under one weighting.
+model_runs <- list(
+  "Ridge" = list(file = "ridge",
+    run = function(r, w) run_glmnet(r, w, alpha = 0, min_ratio = 1e-4)),
+  "Lasso" = list(file = "lasso",
+    run = function(r, w) run_glmnet(r, w, alpha = 1)),
+  "Adaptive lasso" = list(file = "adaptive_lasso",
+    run = function(r, w) run_adaptive(r, w)),
+  "Group lasso" = list(file = "group_lasso",
+    run = function(r, w) run_group(r, w)),
+  "Adaptive group lasso" = list(file = "adaptive_group_lasso",
+    run = function(r, w) run_adaptive(r, w, fit_fun = adaptive_group_fit)),
+  "Elastic net" = list(file = "elastic_net",
+    run = function(r, w) run_elastic(r, w)),
+  "Adaptive elastic net, ridge start" = list(file = "adaptive_elastic_net_ridge",
+    run = function(r, w) run_adaptive_elastic(r, w)),
+  "Adaptive elastic net, elastic net start" = list(file = "adaptive_elastic_net_enet",
+    run = function(r, w) run_adaptive_elastic(r, w, start_fun = enet_start)),
+  "Linear SVM" = list(file = "svm_linear",
+    run = function(r, w) run_svm(r, w))
+)
+
+# Purpose: load one model on one repeat, or run it under both weightings, time it and save it.
+run_repeat <- function(file, run, r) {
+  path <- file.path(results_dir, paste0(file, "_r", r, ".rds"))
+  if (file.exists(path)) return(readRDS(path))
+  started <- Sys.time()
+  runs <- lapply(c("class", "class_gender"), function(w) run(r, w))
+  out <- lapply(c(curves = "curves", predictions = "predictions", selected = "selected"),
+                function(piece) do.call(rbind, lapply(runs, `[[`, piece)))
+  out$minutes <- as.numeric(difftime(Sys.time(), started, units = "mins"))
+  saveRDS(out, path)
+  out
+}
+
+# Purpose: collect the outer-fold predictions of every model on every repeat.
+prediction_columns <- c("repeat_id", "weighting", "outer_fold", "id", "class", "gender",
+                        "prob_min", "prob_1se")
+all_predictions <- do.call(rbind, lapply(names(model_runs), function(m) {
+  do.call(rbind, lapply(1:3, function(r) {
+    one <- run_repeat(model_runs[[m]]$file, model_runs[[m]]$run, r)
+    data.frame(model = m, minutes = one$minutes, one$predictions[prediction_columns])
+  }))
+}))
+
+# Every model must have predicted every participant once per repeat and weighting.
+stopifnot(all(table(all_predictions$model, all_predictions$repeat_id) == 2 * nrow(part)))
+```
+
+### Run time
+The table lists the minutes each model took on each repeat, under both weightings together.
+
+```{r}
+#| label: tbl-repeats-time
+#| tbl-cap: "Run time in minutes of each model on each repeat."
+
+# One row per model, one column per repeat.
+minutes <- tapply(all_predictions$minutes,
+                  list(all_predictions$model, all_predictions$repeat_id), function(v) v[1])
+minutes <- minutes[names(model_runs), ]
+time_table <- data.frame(Model = rownames(minutes), round(minutes, 1), row.names = NULL)
+names(time_table)[-1] <- paste("Repeat", colnames(minutes))
+time_table <- rbind(time_table,
+                    data.frame(Model = "Total", t(colSums(time_table[-1])), check.names = FALSE))
+
+flextable(time_table) |> autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+All nine models take 11.7 minutes on each repeat, about 35 minutes for the three repeats. The run time of each model is nearly the same on every repeat. The linear SVM and the two adaptive elastic nets account for about 70 percent of the total.
+:::
+
+### Ranked results
+The metrics are computed in each outer validation fold of each repeat, 15 folds in all. The table reports the mean over the 15 folds for every model, weighting and rule, ordered by balanced error. The standard error is computed over the five folds within each repeat and then averaged over the three repeats. The last column gives the balanced error of each repeat separately.
+
+```{r}
+#| label: tbl-repeats-ranked
+#| tbl-cap: "All models on three repeats: mean (standard error) of each metric over the outer validation folds, ordered by balanced error."
+
+# Metrics in every outer fold of every repeat, for every model.
+all_folds <- do.call(rbind, lapply(names(model_runs), function(m)
+  data.frame(model = m, fold_metrics(all_predictions[all_predictions$model == m, ]))))
+
+metric_labels <- c(balanced_error = "Balanced error", auc = "ROC AUC",
+                   controls_error = "Controls error", pd_error = "PD error",
+                   accuracy = "Accuracy", balanced_accuracy = "Balanced accuracy")
+
+# One row per model, weighting and rule.
+ranked <- do.call(rbind, lapply(
+  split(all_folds, list(all_folds$model, all_folds$weighting, all_folds$rule), drop = TRUE),
+  function(g) {
+    cells <- sapply(names(metric_labels), function(m)
+      sprintf("%.3f (%.3f)", mean(g[[m]]), mean(tapply(g[[m]], g$repeat_id, sd)) / sqrt(5)))
+    data.frame(Model = g$model[1],
+               Weighting = ifelse(g$weighting[1] == "class", "Class", "Class + gender"),
+               Rule = g$rule[1],
+               order_by = mean(g$balanced_error),
+               t(cells),
+               by_repeat = paste(sprintf("%.3f", tapply(g$balanced_error, g$repeat_id, mean)),
+                                 collapse = ", "))
+  }))
+ranked <- ranked[order(ranked$order_by), ]
+ranked <- data.frame(Rank = seq_len(nrow(ranked)), ranked[names(ranked) != "order_by"])
+names(ranked) <- c("Rank", "Model", "Weighting", "Rule", metric_labels,
+                   "Balanced error in repeats 1, 2, 3")
+
+flextable(ranked) |> fontsize(size = 9, part = "all") |> autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+Over three repeats the lowest balanced error is 0.218, for the lasso with class + gender weights and the minimum rule. On repeat 1 alone the same setting had 0.194. Its error on the three repeats is 0.194, 0.222 and 0.238, so the value from repeat 1 was favourable and the average over three repeats is the more reliable figure.
+
+The first ten rows lie between 0.218 and 0.239, and their standard errors are between 0.020 and 0.038. The differences among them are smaller than one standard error. These rows cover the lasso, the adaptive lasso, both adaptive elastic nets, the group lasso, the elastic net and ridge, so the data do not single out one of these models.
+
+Ridge, which keeps all features, has 0.239 with class weights and is the most stable model across repeats (0.238, 0.233 and 0.245). The advantage of the models that select features is about 0.02, which is also below one standard error.
+
+The minimum rule gives a lower error than the one standard error rule for every model except ridge with class + gender weights. All of the first ten rows use the minimum rule.
+
+The adaptive group lasso has the highest error under all four settings (0.278 to 0.293), and the linear SVM lies between 0.255 and 0.271. Nearly every model has its highest error on repeat 3, which shows how much the division into folds alone moves the result.
+:::
+
+### Trade-off between the two errors
+A participant is classified as PD when the predicted probability is above a cut-off, which is 0.5 everywhere above. A lower cut-off classifies more participants as PD, so fewer PD participants are missed and more controls are classified as PD. The figure and the table show this trade-off for three of the leading settings under the minimum rule. The errors are computed from the outer-fold predictions of each repeat and averaged over the three repeats.
+
+```{r}
+#| label: fig-repeats-tradeoff
+#| fig-cap: "Controls error against PD error as the cut-off moves from 0.05 to 0.95, minimum rule, averaged over three repeats. The labelled points mark the cut-offs 0.3, 0.4 and 0.5."
+#| fig-width: 8
+#| fig-height: 6
+
+# Settings compared, as model and weighting.
+tradeoff_settings <- data.frame(
+  model     = c("Lasso", "Lasso", "Adaptive elastic net, ridge start"),
+  weighting = c("class_gender", "class", "class_gender"),
+  label     = c("Lasso, class + gender weights", "Lasso, class weights",
+                "Adaptive elastic net (ridge start), class + gender weights"))
+cutoffs <- seq(0.05, 0.95, by = 0.05)
+
+# Purpose: both errors at every cut-off for one setting, averaged over the repeats.
+tradeoff <- do.call(rbind, lapply(seq_len(nrow(tradeoff_settings)), function(i) {
+  p <- subset(all_predictions, model == tradeoff_settings$model[i] &
+                               weighting == tradeoff_settings$weighting[i])
+  do.call(rbind, lapply(cutoffs, function(cutoff) {
+    is_pd <- p$prob_min > cutoff
+    data.frame(setting = tradeoff_settings$label[i], cutoff = cutoff,
+               controls_error = mean(tapply(is_pd[p$class == 0], p$repeat_id[p$class == 0], mean)),
+               pd_error = mean(tapply(!is_pd[p$class == 1], p$repeat_id[p$class == 1], mean)))
+  }))
+}))
+tradeoff$balanced_error <- (tradeoff$controls_error + tradeoff$pd_error) / 2
+
+# One curve per setting; labels at three cut-offs.
+marked <- subset(tradeoff, round(cutoff, 2) %in% c(0.3, 0.4, 0.5))
+ggplot(tradeoff, aes(controls_error, pd_error, colour = setting)) +
+  geom_line() +
+  geom_point(data = marked, size = 2) +
+  geom_text(data = marked, aes(label = cutoff), vjust = -0.9, size = 3, show.legend = FALSE) +
+  scale_colour_manual(values = c("#B2182B", "#2166AC", "#4D4D4D")) +
+  guides(colour = guide_legend(ncol = 1)) +
+  labs(x = "Controls error (controls classified as PD)",
+       y = "PD error (PD participants classified as controls)", colour = NULL) +
+  theme(legend.position = "bottom")
+```
+
+```{r}
+#| label: tbl-repeats-tradeoff
+#| tbl-cap: "Controls error, PD error and balanced error at cut-offs from 0.20 to 0.50, minimum rule, averaged over three repeats."
+
+# The part of the trade-off at and below the cut-off of 0.5.
+tradeoff_table <- subset(tradeoff, cutoff >= 0.195 & cutoff <= 0.505)
+tradeoff_table <- tradeoff_table[order(tradeoff_table$setting, -tradeoff_table$cutoff), ]
+
+flextable(tradeoff_table) |>
+  set_header_labels(setting = "Setting", cutoff = "Cut-off", controls_error = "Controls error",
+                    pd_error = "PD error", balanced_error = "Balanced error") |>
+  colformat_double(j = "cutoff", digits = 2) |>
+  colformat_double(j = c("controls_error", "pd_error", "balanced_error"), digits = 3) |>
+  merge_v(j = "setting") |>
+  valign(j = "setting", valign = "top") |>
+  autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+The three curves lie almost on top of each other, so the three settings offer nearly the same trade-off. The choice of cut-off changes the two errors far more than the choice among these settings.
+
+Lowering the cut-off from 0.50 to 0.45 reduces the PD error from about 0.19 to about 0.12 for all three settings. In a set of 123 PD participants this is about 8 fewer missed. The controls error rises by 0.07 to 0.15, which is 3 to 6 more of 42 controls classified as PD.
+
+The cost differs between the settings. For the lasso with class weights the balanced error stays almost unchanged, at 0.226 for a cut-off of 0.45 and 0.235 for 0.40, where the PD error is 0.073 and the controls error 0.397. For the adaptive elastic net the balanced error rises to 0.237 and 0.253, and for the lasso with class + gender weights to 0.250 and 0.277. These differences amount to one to three controls and are within the uncertainty of the estimates.
+
+Below a cut-off of 0.40 little is gained. The PD error is already under 0.10, and each further step classifies about three more controls as PD.
+
+The errors in this table come from the same outer-fold predictions that are used to compare the models. A cut-off chosen from the table is therefore chosen after seeing these results, and its errors are expected to be somewhat higher on new participants.
+:::
+
+## Final model
+
+The final model is the adaptive elastic net with a ridge start, class + gender weights and the minimum rule. A participant is classified as PD when the predicted probability is above 0.35. The model and the cut-off were chosen after the cross-validation results above were seen. The cut-off was lowered from 0.5 so that fewer PD participants are missed, at the cost of more controls classified as PD.
+
+This section tunes and fits the final model on all training participants. The test recordings are not opened.
+
+### Tuning and fit
+Alpha, the power and the penalty are chosen once more by five-fold cross-validation over all training participants. The cross-validation is run on each of the three saved divisions of the participants, and the errors are averaged before the lowest is taken. The model is then fitted once on all training participants with the chosen values, and the fit is saved.
+
+```{r}
+#| label: final-fit
+
+final_weighting <- "class_gender"
+final_cutoff    <- 0.35
+final_file      <- file.path(results_dir, "final_model.rds")
+
+if (file.exists(final_file)) {
+  final <- readRDS(final_file)
+} else {
+  started  <- Sys.time()
+  all_rows <- seq_along(ids)
+
+  # Folds for tuning the ridge start of the fit on all participants:
+  # the five folds of each of the three divisions, numbered 1 to 15.
+  plan_all <- do.call(rbind, lapply(1:3, function(r)
+    data.frame(id = part$id, fold = (r - 1) * 5 + part[[paste0("outer_r", r)]])))
+
+  # Purpose: fit every alpha and power on all training participants.
+  # These fits set the penalty values that are compared, and one of them becomes the final model.
+  full <- lapply(alphas, function(a)
+    adaptive_fit(all_rows, plan_all, all_rows, final_weighting, alpha = a))
+
+  # Purpose: cross-validate on each division. For every fold, the model is fitted without
+  # the fold's participants and the balanced error is computed on them, for every alpha,
+  # power and penalty. The ridge start is tuned on the four remaining folds.
+  cv <- lapply(1:3, function(r) {
+    plan <- data.frame(id = part$id, fold = part[[paste0("outer_r", r)]])
+    lapply(1:5, function(j) {
+      held <- which(ids %in% plan$id[plan$fold == j])
+      lapply(seq_along(alphas), function(a) {
+        fits <- adaptive_fit(setdiff(all_rows, held), plan[plan$fold != j, ], held,
+                             final_weighting, lambdas = lapply(full[[a]], `[[`, "lambda"),
+                             alpha = alphas[a])
+        lapply(fits, function(f) balanced_error_by_column(f$prob))
+      })
+    })
+  })
+
+  # Purpose: one row per alpha, power and penalty, with the error averaged over the divisions.
+  # The standard error is computed over the five folds of each division and then averaged.
+  curves <- do.call(rbind, lapply(seq_along(alphas), function(a) {
+    do.call(rbind, lapply(seq_along(gammas), function(g) {
+      by_division <- lapply(cv, function(division)
+        sapply(division, function(fold) fold[[a]][[g]]))
+      data.frame(alpha = alphas[a], gamma = gammas[g],
+                 lambda = full[[a]][[g]]$lambda,
+                 n_features = colSums(full[[a]][[g]]$beta != 0),
+                 train_error = balanced_error_by_column(full[[a]][[g]]$prob),
+                 cv_error = rowMeans(sapply(by_division, rowMeans)),
+                 cv_se = rowMeans(sapply(by_division, function(e) apply(e, 1, sd) / sqrt(5))))
+    }))
+  }))
+
+  # Minimum rule: lowest averaged error. Ties go to the larger alpha, then the smaller
+  # power, then the heavier penalty, which is the order of the rows.
+  best <- which(curves$cv_error <= min(curves$cv_error) + 1e-12)[1]
+  curves$chosen <- seq_len(nrow(curves)) == best
+  same <- curves$alpha == curves$alpha[best] & curves$gamma == curves$gamma[best]
+  a <- match(curves$alpha[best], alphas)
+  g <- match(curves$gamma[best], gammas)
+  i <- best - which(same)[1] + 1
+
+  final <- list(curves = curves,
+                beta = full[[a]][[g]]$beta[, i],
+                prob = full[[a]][[g]]$prob[, i],
+                minutes = as.numeric(difftime(Sys.time(), started, units = "mins")))
+  saveRDS(final, final_file)
+}
+
+chosen <- final$curves[final$curves$chosen, ]
+stopifnot(nrow(chosen) == 1, length(final$beta) == ncol(X), length(final$prob) == nrow(part))
+```
+
+The tuning and the fit took `r round(final$minutes, 1)` minutes.
+
+### Chosen values
+The table lists the values chosen for the final model, with its cross-validation error at the cut-off of 0.5 that was used for tuning.
+
+```{r}
+#| label: tbl-final-settings
+#| tbl-cap: "Final model: chosen tuning values, number of features kept and balanced error at the cut-off of 0.5 used for tuning."
+
+settings_table <- data.frame(
+  Item = c("Alpha", "Power", "Penalty", "Features kept (of 717)",
+           "Cross-validation balanced error, mean (standard error)",
+           "Balanced error on the training participants"),
+  Value = c(chosen$alpha, chosen$gamma, signif(chosen$lambda, 3), chosen$n_features,
+            sprintf("%.3f (%.3f)", chosen$cv_error, chosen$cv_se),
+            sprintf("%.3f", chosen$train_error)))
+
+flextable(settings_table) |> autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+The final model uses alpha 0.75 and power 1 and keeps 63 of the 717 features. Alpha 0.75 was also the value chosen most often in the outer folds.
+
+The cross-validation error of 0.183 is the lowest of 900 combinations and was used to choose among them, so it is too favourable as an estimate for new participants. The estimate for this model from the nested cross-validation is 0.220 at the cut-off of 0.5.
+
+The balanced error on the training participants is 0.060, far below both values. The model fits the training participants much more closely than it predicts held-out participants, as for all models in this document.
+:::
+
+### Tuning curves
+The averaged cross-validation error is drawn against the penalty for every alpha and power. The chosen combination is marked.
+
+```{r}
+#| label: fig-final-tuning
+#| fig-cap: "Final model: cross-validation balanced error averaged over three divisions (red, with one standard error) and balanced error on the training participants (blue), for every alpha (rows) and power (columns). The vertical line marks the chosen penalty."
+#| fig-width: 10
+#| fig-height: 7
+
+ggplot(final$curves, aes(log(lambda))) +
+  geom_ribbon(aes(ymin = cv_error - cv_se, ymax = cv_error + cv_se), fill = "grey80") +
+  geom_line(aes(y = cv_error, colour = "Cross-validation")) +
+  geom_line(aes(y = train_error, colour = "Training participants")) +
+  geom_vline(data = chosen, aes(xintercept = log(lambda))) +
+  facet_grid(paste("Alpha", alpha) ~ paste("Power", gamma)) +
+  scale_colour_manual(values = c("Cross-validation" = "#B2182B",
+                                 "Training participants" = "#2166AC")) +
+  labs(x = "log(penalty)", y = "Balanced error", colour = NULL) +
+  theme(legend.position = "bottom")
+```
+
+::: {.callout-note title="Interpretation"}
+The nine panels have the same shape. The cross-validation error is highest at the heaviest penalties and falls slowly to about 0.19 to 0.21 at the lightest penalties, where the curve is flat. The lowest values of the nine panels differ by less than one standard error, so alpha and the power have little influence on the error.
+
+The chosen penalty lies near the light end of its grid, in the flat part of the curve. A slightly different penalty would give nearly the same error and a different number of features.
+
+The error on the training participants falls steadily as the penalty becomes lighter, while the cross-validation error stops improving.
+:::
+
+### Features kept
+The first table counts the features kept in each feature family. The second lists every feature kept, with its coefficient on the standardized scale and the number of the 15 cross-validation fits of this model, under the same weights and rule, that also kept it.
+
+```{r}
+#| label: tbl-final-families
+#| tbl-cap: "Final model: features kept in each feature family."
+
+kept <- final$beta != 0
+family_table <- data.frame(
+  Family = levels(family),
+  "Features in the family" = as.vector(table(family)),
+  "Features kept" = as.vector(tapply(kept, family, sum)),
+  check.names = FALSE)
+
+flextable(family_table) |> autofit()
+```
+
+```{r}
+#| label: tbl-final-features
+#| tbl-cap: "Final model: features kept, ordered by the size of the coefficient, and the number of the 15 cross-validation fits that kept the same feature."
+
+# Features kept by this model in the outer folds of the three repeats (class + gender, minimum rule).
+selected_cv <- do.call(rbind, lapply(1:3, function(r)
+  readRDS(file.path(results_dir, paste0("adaptive_elastic_net_ridge_r", r, ".rds")))$selected))
+selected_cv <- subset(selected_cv, weighting == final_weighting & rule == "min")
+times_kept  <- table(selected_cv$feature)
+
+feature_table <- data.frame(
+  Feature = names(final$beta)[kept],
+  Family = as.character(family[kept]),
+  Coefficient = round(final$beta[kept], 3),
+  kept_cv = as.integer(times_kept)[match(names(final$beta)[kept], names(times_kept))],
+  row.names = NULL)
+feature_table$kept_cv[is.na(feature_table$kept_cv)] <- 0
+feature_table <- feature_table[order(-abs(feature_table$Coefficient)), ]
+
+flextable(feature_table) |>
+  set_header_labels(kept_cv = "Kept in cross-validation fits (of 15)") |>
+  autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+Of the 63 features kept, 33 are TQWT features and 19 are MFCC features. These two families supply 52 of the 63. Six features come from the Vocal Fold family, two from the Baseline family, and one each from the Intensity, Bandwidth and Wavelet families. Only one of the 182 Wavelet features is kept.
+
+The features with the largest coefficients are also the most stable. Seventeen features were kept in at least 10 of the 15 cross-validation fits, and 12 of the 15 features with the largest coefficients are among them. The two largest, both MFCC features, were kept in 14 fits.
+
+Many of the remaining features are less stable. Twenty-one were kept in 5 or fewer of the 15 fits, and three were never kept. These have small coefficients. The model is therefore best described by its stable features, and the full list of 63 depends on the participants used for fitting.
+:::
+
+### Training participants at the chosen cut-off
+The fitted model is applied to the training participants at the cut-off of 0.35. These are the participants the model was fitted to, so the counts are more favourable than those expected for new participants. The cross-validation errors at this cut-off are in the trade-off table above.
+
+```{r}
+#| label: tbl-final-training
+#| tbl-cap: "Final model on the training participants at the cut-off of 0.35. The model was fitted to these participants."
+
+truth <- part$class[match(names(final$prob), part$id)]
+is_pd <- final$prob > final_cutoff
+training_table <- data.frame(
+  Group = c("Controls", "PD"),
+  Participants = c(sum(truth == 0), sum(truth == 1)),
+  "Classified as controls" = c(sum(!is_pd & truth == 0), sum(!is_pd & truth == 1)),
+  "Classified as PD" = c(sum(is_pd & truth == 0), sum(is_pd & truth == 1)),
+  check.names = FALSE)
+
+flextable(training_table) |> autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+At the cut-off of 0.35 the fitted model classifies all 123 PD participants and 38 of the 42 controls correctly. The model was fitted to these participants, so these counts do not describe its performance on new participants.
+
+In the cross-validation at the same cut-off, about 9 of 123 PD participants and about 20 of 42 controls were misclassified. The difference between the two sets of counts shows how closely the model follows the participants it was fitted to.
+:::
+
+## Test set
+
+The final model is applied to the test participants once. The test recordings are opened here for the first time. They are standardized with the means and standard deviations of the training recordings, the saved model gives each recording a probability, and the three recordings of a participant are averaged. Nothing about the model or the cut-off is changed after this step.
+
+```{r}
+#| label: test-predictions
+
+# Purpose: read the test recordings and check that they match the training layout
+# and share no participant with the training recordings.
+pd_test  <- readRDS("../02_data/processed/test_recordings.rds")
+stopifnot(all(c("id", "class", predictor_names) %in% names(pd_test)))
+X_test   <- as.matrix(pd_test[predictor_names])
+ids_test <- pd_test$id
+stopifnot(ncol(X_test) == ncol(X), identical(colnames(X_test), colnames(X)),
+          !anyNA(X_test), !anyNA(ids_test), !any(ids_test %in% ids),
+          all(pd_test$class %in% c(0, 1)))
+
+# Purpose: rebuild the final fit from the training recordings with the chosen alpha and power,
+# and check that its coefficients at the chosen penalty equal the saved final model.
+all_rows <- seq_along(ids)
+plan_all <- do.call(rbind, lapply(1:3, function(r)
+  data.frame(id = part$id, fold = (r - 1) * 5 + part[[paste0("outer_r", r)]])))
+start    <- abs(ridge_start(all_rows, plan_all, final_weighting))
+scale_by <- (start / mean(start[start > 0]))^chosen$gamma
+final_fit <- glmnet(sweep(standardize_with(X, X), 2, scale_by, "*"), y,
+                    family = "binomial", alpha = chosen$alpha,
+                    weights = fit_weights(y, gender, final_weighting),
+                    nlambda = 101, lambda.min.ratio = 0.01, standardize = FALSE)
+rebuilt <- as.numeric(as.matrix(coef(final_fit, s = chosen$lambda))[-1, 1] * scale_by)
+stopifnot(isTRUE(all.equal(rebuilt, as.numeric(final$beta), tolerance = 1e-8)))
+
+# Purpose: check the prediction steps on the training recordings. The probabilities of the
+# training participants must equal those saved with the final model.
+x_train    <- sweep(standardize_with(X, X), 2, scale_by, "*")
+prob_train <- predict(final_fit, newx = x_train, s = chosen$lambda, type = "response")
+stopifnot(isTRUE(all.equal(as.numeric(participant_mean(prob_train, ids)),
+                           as.numeric(final$prob), tolerance = 1e-8)))
+
+# Purpose: predict the test recordings and average the recordings of each participant.
+x_test    <- sweep(standardize_with(X_test, X), 2, scale_by, "*")
+prob_test <- predict(final_fit, newx = x_test, s = chosen$lambda, type = "response")
+test <- data.frame(id = sort(unique(ids_test)),
+                   prob = as.numeric(participant_mean(prob_test, ids_test)))
+test$class <- pd_test$class[match(test$id, ids_test)]
+
+# Every test participant must have one class, and every recording must have been used.
+stopifnot(all(tapply(pd_test$class, ids_test, function(v) length(unique(v))) == 1),
+          !anyNA(test$prob), !anyNA(test$class),
+          nrow(test) == length(unique(ids_test)),
+          all(test$prob >= 0 & test$prob <= 1))
+saveRDS(test, file.path(results_dir, "final_test_predictions.rds"))
+```
+
+### Metrics on the test participants
+The metrics are computed at the chosen cut-off of 0.35 and, for reference, at 0.5. The last column gives the cross-validation estimate at 0.35 for the same model, computed from the outer-fold predictions of each repeat and averaged over the three repeats.
+
+```{r}
+#| label: tbl-test-metrics
+#| tbl-cap: "Final model on the test participants at the cut-offs 0.35 and 0.5, with the cross-validation estimate at 0.35."
+
+# Purpose: the six metrics at a given cut-off.
+metrics_at <- function(class, prob, cutoff) {
+  is_pd <- prob > cutoff
+  controls_error <- mean(is_pd[class == 0])
+  pd_error       <- mean(!is_pd[class == 1])
+  c("Balanced error" = (controls_error + pd_error) / 2,
+    "ROC AUC" = (mean(rank(prob)[class == 1]) - (sum(class == 1) + 1) / 2) / sum(class == 0),
+    "Controls error" = controls_error,
+    "PD error" = pd_error,
+    "Accuracy" = mean(is_pd == (class == 1)),
+    "Balanced accuracy" = 1 - (controls_error + pd_error) / 2)
+}
+
+# Cross-validation estimate for the final model at the chosen cut-off.
+cv_final <- subset(all_predictions, model == "Adaptive elastic net, ridge start" &
+                                    weighting == final_weighting)
+cv_at_cutoff <- rowMeans(sapply(1:3, function(r) {
+  p <- cv_final[cv_final$repeat_id == r, ]
+  metrics_at(p$class, p$prob_min, final_cutoff)
+}))
+
+test_metrics <- data.frame(
+  Metric = names(cv_at_cutoff),
+  at_final = metrics_at(test$class, test$prob, final_cutoff),
+  at_half  = metrics_at(test$class, test$prob, 0.5),
+  cv = cv_at_cutoff,
+  row.names = NULL)
+
+flextable(test_metrics) |>
+  set_header_labels(at_final = "Test set, cut-off 0.35", at_half = "Test set, cut-off 0.5",
+                    cv = "Cross-validation, cut-off 0.35") |>
+  colformat_double(digits = 3) |>
+  autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+At the chosen cut-off of 0.35 the test results are close to the cross-validation estimates. The balanced error is 0.281 against an estimate of 0.269, the PD error 0.062 against 0.070, the controls error 0.500 against 0.468, and the accuracy 0.828 in both. The cross-validation described the behaviour of the model on new participants well.
+
+The ROC AUC is 0.849 on the test participants and 0.839 in cross-validation. The model ranks new participants as well as it ranked held-out training participants.
+
+At the cut-off of 0.5 the balanced error on the test participants is 0.266, lower than at 0.35. The lower cut-off was chosen to miss fewer PD participants, not to reduce the balanced error, and the test results show the same exchange as the cross-validation: the PD error falls from 0.123 to 0.062 and the controls error rises from 0.409 to 0.500.
+
+The balanced error of 0.266 at the cut-off of 0.5 is higher than the cross-validation estimate of 0.220 for that cut-off. The difference comes from the controls, and it is within the uncertainty expected with 22 control participants.
+:::
+
+### Counts on the test participants
+The table gives the confusion counts of the test participants at both cut-offs: the number in each group classified as controls and as PD, the number misclassified, and an exact 95 percent interval for each error.
+
+```{r}
+#| label: tbl-test-counts
+#| tbl-cap: "Final model on the test participants: confusion counts in each group, with exact binomial 95 percent intervals for the errors."
+
+# Purpose: one row per cut-off and group.
+count_rows <- do.call(rbind, lapply(c(final_cutoff, 0.5), function(cutoff) {
+  is_pd <- test$prob > cutoff
+  do.call(rbind, lapply(c(0, 1), function(group) {
+    wrong <- sum((is_pd != (group == 1)) & test$class == group)
+    n     <- sum(test$class == group)
+    interval <- binom.test(wrong, n)$conf.int
+    data.frame("Cut-off" = cutoff,
+               Group = ifelse(group == 0, "Controls", "PD"),
+               Participants = n,
+               "Classified as controls" = sum(!is_pd & test$class == group),
+               "Classified as PD" = sum(is_pd & test$class == group),
+               Misclassified = wrong,
+               Error = sprintf("%.3f", wrong / n),
+               "95 percent interval" = sprintf("%.3f to %.3f", interval[1], interval[2]),
+               check.names = FALSE)
+  }))
+}))
+
+flextable(count_rows) |>
+  colformat_double(j = "Cut-off", digits = 2) |>
+  merge_v(j = "Cut-off") |>
+  valign(j = "Cut-off", valign = "top") |>
+  autofit()
+```
+
+::: {.callout-note title="Interpretation"}
+The test set has 87 participants, 22 controls and 65 with PD. At the cut-off of 0.35 the model classifies 61 of the 65 PD participants as PD and misses 4. It classifies 11 of the 22 controls as PD.
+
+Compared with the cut-off of 0.5, the lower cut-off finds 4 more PD participants and classifies 2 more controls as PD.
+
+The intervals are wide because the groups are small. The controls error of 0.500 has an interval from 0.282 to 0.718, so the test set does not determine it precisely. The PD error of 0.062 has an interval from 0.017 to 0.150. One control participant changes the controls error by 0.045.
+:::
+
+### Confusion matrix
+The same counts are drawn as a confusion matrix for each cut-off. Each tile gives the number of test participants and the share of its row.
+
+```{r}
+#| label: fig-test-confusion
+#| fig-cap: "Final model on the test participants: confusion matrix at the cut-offs 0.35 and 0.5. Each tile shows the number of participants and the percentage of the true group."
+#| fig-width: 9
+#| fig-height: 4.5
+
+# Purpose: one tile per true group, predicted group and cut-off.
+tiles <- do.call(rbind, lapply(c(final_cutoff, 0.5), function(cutoff) {
+  is_pd <- test$prob > cutoff
+  do.call(rbind, lapply(c(0, 1), function(truth) {
+    do.call(rbind, lapply(c(0, 1), function(predicted) {
+      n <- sum(test$class == truth & is_pd == (predicted == 1))
+      data.frame(cutoff = paste("Cut-off", format(cutoff, nsmall = 2)),
+                 truth = ifelse(truth == 0, "Controls", "PD"),
+                 predicted = ifelse(predicted == 0, "Controls", "PD"),
+                 n = n,
+                 share = n / sum(test$class == truth),
+                 result = ifelse(truth == predicted, "Correct", "Misclassified"))
+    }))
+  }))
+}))
+tiles$cutoff <- factor(tiles$cutoff, levels = unique(tiles$cutoff))
+tiles$truth  <- factor(tiles$truth, levels = c("PD", "Controls"))
+
+ggplot(tiles, aes(predicted, truth, fill = result)) +
+  geom_tile(colour = "white", linewidth = 1.5) +
+  geom_text(aes(label = sprintf("%d\n(%.0f%%)", n, 100 * share)), size = 5) +
+  facet_wrap(~ cutoff) +
+  scale_fill_manual(values = c("Correct" = "#B8D4E8", "Misclassified" = "#F4C7B8")) +
+  labs(x = "Classified as", y = "True group", fill = NULL) +
+  theme(panel.grid = element_blank(), legend.position = "bottom")
+```
+
+::: {.callout-note title="Interpretation"}
+The model is sensitive and not specific. At the cut-off of 0.35 it identifies 94 percent of the PD participants and half of the controls. A positive result is therefore weak evidence of PD, because half of the controls also receive one, while a negative result is uncommon among PD participants.
+
+Of the 72 participants classified as PD, 61 have PD. Of the 15 classified as controls, 11 are controls. These shares depend on the proportion of PD participants in the data, which is about three in four here and would be far lower in a general population.
+
+The results apply to participants recorded under the conditions of this study. The test participants come from the same study as the training participants, so the results do not show how the model performs with other recording equipment, other languages or another mix of participants.
+:::
